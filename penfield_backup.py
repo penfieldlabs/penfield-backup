@@ -711,13 +711,16 @@ def read_api_key_file(path: Path) -> str:
     return _validate_api_key_value(content, f"--api-key-file ({path})")
 
 
-def exchange_api_key(api_base: str, api_key: str) -> str:
+def exchange_api_key(
+    api_base: str, api_key: str, *, deadline: float | None = None
+) -> str:
     """Exchange a Penfield API key for a short-lived Bearer JWT via POST /api/v2/auth/token."""
     register_secret(api_key)
     status, data, _ = http_json_retry(
         f"{api_base}/api/v2/auth/token",
         method="POST",
         headers={"Authorization": f"Bearer {api_key}"},
+        deadline=deadline,
     )
     if status != 200 or not isinstance(data, dict):
         detail = _extract_error_message(data, f"HTTP {status}")
@@ -753,9 +756,21 @@ def register_client(auth_base: str) -> str:
     return str(data["client_id"])
 
 
-def try_refresh(auth_base: str, client_id: str, refresh_token: str) -> tuple[str, str] | None:
+def try_refresh(
+    auth_base: str,
+    client_id: str,
+    refresh_token: str,
+    *,
+    deadline: float | None = None,
+) -> tuple[str, str] | None:
     """Attempt to refresh an OAuth access token. Returns (access_token, refresh_token) or None."""
     register_secret(refresh_token)
+    req_timeout = float(HTTP_TIMEOUT)
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutExceededError("Operation timed out before token refresh.")
+        req_timeout = min(req_timeout, remaining)
     try:
         status, tok, _ = http_json(
             f"{auth_base}/oauth/token",
@@ -766,9 +781,15 @@ def try_refresh(auth_base: str, client_id: str, refresh_token: str) -> tuple[str
                 "client_id": client_id,
             },
             content_type="application/x-www-form-urlencoded",
+            timeout=req_timeout,
         )
-    except NetworkError:
+    except NetworkError as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutExceededError("Operation timed out during token refresh.") from exc
         return None
+
+    if deadline is not None and time.monotonic() > deadline:
+        raise TimeoutExceededError("Operation timed out during token refresh.")
 
     if status == 200 and isinstance(tok, dict):
         raw_access = tok.get("access_token")
@@ -819,9 +840,9 @@ def device_code_flow(
         raise BackupError("Device authorization response missing required fields.")
 
     register_secret(device_code)
-    interval = int(data.get("interval", 5) or 5)
-    expires_in = int(data.get("expires_in", DEVICE_POLL_MAX) or DEVICE_POLL_MAX)
-    deadline = time.monotonic() + min(expires_in, DEVICE_POLL_MAX)
+    interval = max(1, int(data.get("interval", 5) or 5))
+    expires_in = max(1, int(data.get("expires_in", DEVICE_POLL_MAX) or DEVICE_POLL_MAX))
+    expires_at = time.monotonic() + min(expires_in, DEVICE_POLL_MAX)
 
     console.info(f"  {console.bold}Open this URL and enter the code:{console.reset}\n")
     console.info(f"  {console.blue}{verification_uri}{console.reset}")
@@ -835,11 +856,13 @@ def device_code_flow(
 
     console.status("Waiting for authorization...")
 
-    while time.monotonic() < deadline:
-        remaining = deadline - time.monotonic()
+    while True:
+        if time.monotonic() + interval > expires_at:
+            break
+        time.sleep(float(interval))
+        remaining = expires_at - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(float(interval), remaining))
         try:
             poll_status, tok, _ = http_json(
                 f"{auth_base}/oauth/token",
@@ -850,8 +873,10 @@ def device_code_flow(
                     "client_id": client_id,
                 },
                 content_type="application/x-www-form-urlencoded",
+                timeout=min(float(HTTP_TIMEOUT), remaining),
             )
         except NetworkError:
+            # RFC 8628 §3.5: wait at least `interval` (bounded by expiry) before next poll
             continue
 
         if poll_status == 200 and isinstance(tok, dict) and isinstance(tok.get("access_token"), str):
@@ -910,17 +935,26 @@ class AuthSession:
     def auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.access_token}"}
 
-    def refresh_credentials(self) -> bool:
+    def refresh_credentials(self, *, deadline: float | None = None) -> bool:
         """Try to obtain a fresh Bearer token on 401."""
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutExceededError("Operation timed out before token refresh.")
+
         if self.auth_mode == "api_key" and self.api_key:
             try:
-                self.access_token = exchange_api_key(self.api_base, self.api_key)
+                self.access_token = exchange_api_key(
+                    self.api_base, self.api_key, deadline=deadline
+                )
                 return True
+            except TimeoutExceededError:
+                raise
             except BackupError:
                 return False
 
         if self.refresh_token and self.client_id:
-            result = try_refresh(self.auth_base, self.client_id, self.refresh_token)
+            result = try_refresh(
+                self.auth_base, self.client_id, self.refresh_token, deadline=deadline
+            )
             if result:
                 self.access_token, self.refresh_token = result
                 save_auth(
@@ -957,7 +991,7 @@ class AuthSession:
         if status == 401:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutExceededError("Operation timed out before token refresh.")
-            if self.refresh_credentials():
+            if self.refresh_credentials(deadline=deadline):
                 status, resp_data, resp_headers = http_json_retry(
                     url,
                     method=method,
@@ -1241,16 +1275,74 @@ def poll_export_job(
 _MANIFEST_PAYLOAD_SECTIONS = ("memories", "relationships", "contexts", "artifacts", "documents")
 
 
-def _zip_member_has_nonempty_line(zf: zipfile.ZipFile, member: str) -> bool:
+_MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+
+
+def _manifest_account_identity(manifest: Any) -> tuple[str, str] | None:
+    """Extract canonical (tenant_id, user_id) scope from an export manifest.json."""
+    if not isinstance(manifest, dict):
+        return None
+    tenant = manifest.get("source_tenant_id") or manifest.get("tenant_id")
+    user = (
+        manifest.get("source_user_id")
+        or manifest.get("user_id")
+        or manifest.get("account_id")
+    )
+    tenant_str = tenant.strip() if isinstance(tenant, str) and tenant.strip() else ""
+    user_str = user.strip() if isinstance(user, str) and user.strip() else ""
+    if not tenant_str and not user_str:
+        return None
+    return (tenant_str, user_str)
+
+
+def _read_archive_account_identity(zip_path: Path) -> tuple[str, str] | None:
+    """Read account identity from an existing archive's manifest.json, or None if unavailable."""
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            if "manifest.json" not in zf.namelist():
+                return None
+            info = zf.getinfo("manifest.json")
+            if info.file_size > _MAX_MANIFEST_BYTES:
+                return None
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            return _manifest_account_identity(manifest)
+    except (
+        zipfile.BadZipFile,
+        zlib.error,
+        RuntimeError,
+        NotImplementedError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        OSError,
+    ):
+        return None
+
+
+def _validate_and_count_jsonl(zf: zipfile.ZipFile, member: str) -> int:
+    """Stream a JSONL member and verify every non-empty line is a JSON object."""
+    count = 0
     with zf.open(member, "r") as handle:
-        for line in handle:
-            if line.strip():
-                return True
-    return False
+        for line_no, raw_line in enumerate(handle, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                raise BackupError(
+                    f"Export ZIP payload {member} line {line_no} is not valid JSON: {exc}"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise BackupError(
+                    f"Export ZIP payload {member} line {line_no} must be a JSON object."
+                )
+            count += 1
+    return count
 
 
 def verify_export_zip(zip_path: Path) -> dict[str, Any]:
-    """Verify ZIP integrity (non-empty, testzip() is None, valid manifest.json & declared payloads)."""
+    """Verify ZIP integrity (non-empty, testzip() is None, valid manifest.json & JSONL payloads)."""
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
             names = zf.namelist()
@@ -1281,18 +1373,25 @@ def verify_export_zip(zip_path: Path) -> dict[str, Any]:
                         raise BackupError(
                             f"Export manifest.json has invalid count for {section!r}."
                         )
-                    if count_val > 0:
-                        member = f"{section}.jsonl"
+                    member = f"{section}.jsonl"
+                    if count_val == 0:
+                        if member in name_set:
+                            actual = _validate_and_count_jsonl(zf, member)
+                            if actual != 0:
+                                raise BackupError(
+                                    f"Export ZIP payload {member} has {actual} record(s), "
+                                    f"expected 0 from manifest."
+                                )
+                    else:
                         if member not in name_set:
                             raise BackupError(
                                 f"Export ZIP is missing {member} (manifest declares {count_val} {section})."
                             )
-                        if zf.getinfo(member).file_size <= 0 or not _zip_member_has_nonempty_line(
-                            zf, member
-                        ):
+                        actual = _validate_and_count_jsonl(zf, member)
+                        if actual != count_val:
                             raise BackupError(
-                                f"Export ZIP payload {member} is empty "
-                                f"(manifest declares {count_val} {section})."
+                                f"Export ZIP payload {member} has {actual} record(s), "
+                                f"expected {count_val} from manifest."
                             )
             return manifest
     except (zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError, OSError) as exc:
@@ -1602,7 +1701,12 @@ def publish_export_backup(
                     except FileExistsError:
                         continue
                 if keep is not None and final_path.is_file() and not final_path.is_symlink():
-                    pruned = prune_old_backups(rotation_dir, keep=keep, newest_path=final_path)
+                    pruned = prune_old_backups(
+                        rotation_dir,
+                        keep=keep,
+                        newest_path=final_path,
+                        account_identity=_manifest_account_identity(manifest),
+                    )
             else:
                 _publish_part_file(part_path, final_path, allow_overwrite=True)
     except BaseException:
@@ -1640,12 +1744,31 @@ def _pick_unique_backup_path(
     now_func: Callable[[], time.struct_time] = time.gmtime,
 ) -> Path:
     stamp = time.strftime("%Y%m%d-%H%M%S", now_func())
-    candidate = output_dir / f"penfield-backup-{stamp}.zip"
-    suffix = 2
-    while candidate.exists() or candidate.is_symlink():
-        candidate = output_dir / f"penfield-backup-{stamp}-{suffix}.zip"
-        suffix += 1
-    return candidate
+    date_part, time_part = stamp.split("-", 1)
+    max_suffix: int | None = None
+    if output_dir.is_dir():
+        for entry in output_dir.iterdir():
+            match = _BACKUP_FILENAME_RE.match(entry.name)
+            if not match:
+                continue
+            if match.group(1) == date_part and match.group(2) == time_part:
+                seq = int(match.group(3)) if match.group(3) else 0
+                if max_suffix is None or seq > max_suffix:
+                    max_suffix = seq
+
+    if max_suffix is None:
+        candidate = output_dir / f"penfield-backup-{stamp}.zip"
+        if not candidate.exists() and not candidate.is_symlink():
+            return candidate
+        next_suffix = 2
+    else:
+        next_suffix = 2 if max_suffix < 2 else max_suffix + 1
+
+    while True:
+        candidate = output_dir / f"penfield-backup-{stamp}-{next_suffix}.zip"
+        if not candidate.exists() and not candidate.is_symlink():
+            return candidate
+        next_suffix += 1
 
 
 def resolve_output_target(
@@ -1676,24 +1799,34 @@ def resolve_output_target(
     return _pick_unique_backup_path(target, now_func=now_func), target
 
 
-def _backup_sort_key(path: Path) -> tuple[str, str, int, int]:
+def _backup_sort_key(path: Path) -> tuple[str, int, str]:
     match = _BACKUP_FILENAME_RE.match(path.name)
     if not match:
-        return ("", "", 0, 0)
+        return ("", -1, path.name)
     date_part, time_part, seq_part = match.groups()
-    seq = int(seq_part) if seq_part else 1
-    try:
-        mtime_ns = path.stat().st_mtime_ns
-    except OSError:
-        mtime_ns = 0
-    return (date_part, time_part, seq, mtime_ns)
+    numeric_suffix = int(seq_part) if seq_part else 0
+    return (f"{date_part}-{time_part}", numeric_suffix, path.name)
 
 
-def prune_old_backups(output_dir: Path, keep: int, newest_path: Path) -> list[Path]:
-    """Retain only the newest `keep` penfield-backup-*.zip files in output_dir."""
+def prune_old_backups(
+    output_dir: Path,
+    keep: int,
+    newest_path: Path,
+    *,
+    account_identity: tuple[str, str] | None = None,
+) -> list[Path]:
+    """Retain only the newest `keep` same-account penfield-backup-*.zip files in output_dir."""
     if keep < 1 or not output_dir.is_dir():
         return []
     if newest_path.is_symlink() or not newest_path.is_file():
+        return []
+
+    target_identity = (
+        account_identity
+        if account_identity is not None
+        else _read_archive_account_identity(newest_path)
+    )
+    if target_identity is None:
         return []
 
     newest_resolved = newest_path.resolve()
@@ -1705,17 +1838,28 @@ def prune_old_backups(output_dir: Path, keep: int, newest_path: Path) -> list[Pa
             continue
         if entry.resolve() == newest_resolved:
             continue
+        entry_identity = _read_archive_account_identity(entry)
+        if entry_identity != target_identity:
+            continue
         candidates.append(entry)
 
     candidates.sort(key=_backup_sort_key, reverse=True)
     to_remove = candidates[max(0, keep - 1) :]
     removed: list[Path] = []
+    unlink_errors: list[str] = []
     for old_path in to_remove:
         try:
             old_path.unlink()
             removed.append(old_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            unlink_errors.append(f"{old_path.name}: {exc}")
+
+    if unlink_errors:
+        joined = "; ".join(unlink_errors)
+        raise BackupError(
+            f"Backup saved to {newest_path}, but failed to prune {len(unlink_errors)} "
+            f"older backup(s): {joined}"
+        )
     return removed
 
 

@@ -138,10 +138,18 @@ curl -fsSL "https://api.penfield.app/api/v2/exports/$JOB_ID/download" \
 
 ## Security & Integrity
 
-- Streams downloads into an exclusive `0600` `.part` file in the destination directory, verifies `Content-Length`, checks ZIP CRC integrity (`testzip() is None`) and `manifest.json`, and atomically promotes via `os.replace()`.
-- Cleans up `.part` files on errors or `Ctrl-C` and never prunes older backups unless the new backup passes verification.
+- Streams downloads into an exclusive `0600` `.part` file in the destination directory, verifies `Content-Length`, checks ZIP CRC integrity (`testzip() is None`), validates `manifest.json` and JSONL payload records, and atomically promotes via `os.replace()`.
+- Cleans up `.part` files on errors or `Ctrl-C`, never prunes older backups unless the new backup passes verification, scopes `--keep` rotation to backups from the same Penfield account (`source_tenant_id`/`source_user_id`), and exits non-zero if pruning fails.
 - Strips `Authorization` / API key headers on cross-host redirects and rejects non-HTTPS download redirects.
 - Redacts tokens, API keys, and signed URL query parameters from error output.
+
+## Upgrading from v1.x
+
+v2.0.0 switches from client-side endpoint crawling to Penfield's official `/api/v2/exports` backend with three breaking changes:
+
+- **Output format:** Writes a single verified, `penfield-import`-compatible `.zip` archive (`penfield-backup-YYYYMMDD-HHMMSS.zip`) instead of a loose directory of `memories.json`, `artifacts/`, and `documents/`.
+- **Default output directory:** Changed from `./penfield-backup` to `./penfield-backups`.
+- **`--resume` removed:** Exports are now generated server-side and downloaded atomically, so client-side checkpointing is no longer needed.
 
 ## License
 

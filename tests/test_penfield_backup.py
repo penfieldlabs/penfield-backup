@@ -28,7 +28,12 @@ sys.path.insert(0, str(REPO_ROOT))
 import penfield_backup as pb  # noqa: E402
 
 
-def _make_valid_export_zip_bytes(counts: dict[str, int] | None = None) -> bytes:
+def _make_valid_export_zip_bytes(
+    counts: dict[str, int] | None = None,
+    *,
+    tenant_id: str = "pf_test_tenant",
+    user_id: str = "00000000-0000-0000-0000-000000000001",
+) -> bytes:
     buf = io.BytesIO()
     effective_counts = counts or {
         "memories": 2,
@@ -40,7 +45,8 @@ def _make_valid_export_zip_bytes(counts: dict[str, int] | None = None) -> bytes:
     manifest = {
         "schema_version": "1.0.0",
         "exported_at": "2026-12-23T00:00:00Z",
-        "source_tenant_id": "pf_test_tenant",
+        "source_tenant_id": tenant_id,
+        "source_user_id": user_id,
         "counts": effective_counts,
         "producer": "penfield-api",
     }
@@ -48,9 +54,13 @@ def _make_valid_export_zip_bytes(counts: dict[str, int] | None = None) -> bytes:
         zf.writestr("manifest.json", json.dumps(manifest))
         zf.writestr(
             "memories.jsonl",
-            '{"id":"m1","content":"hello"}\n{"id":"m2","content":"world"}\n',
+            '{"id":"m1","content":"hello","memory_type":"fact"}\n'
+            '{"id":"m2","content":"world","memory_type":"fact"}\n',
         )
-        zf.writestr("relationships.jsonl", '{"id":"r1","source":"m1","target":"m2"}\n')
+        zf.writestr(
+            "relationships.jsonl",
+            '{"id":"r1","from_id":"m1","to_id":"m2","relationship_type":"supports"}\n',
+        )
         zf.writestr("contexts.jsonl", "")
         zf.writestr("artifacts.jsonl", "")
         zf.writestr("documents.jsonl", "")
@@ -1352,9 +1362,33 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
             zf.writestr("memories.jsonl", "   \n")
         with self.assertRaises(pb.BackupError) as ctx:
             pb.verify_export_zip(empty_payload)
-        self.assertIn("is empty", str(ctx.exception))
+        self.assertIn("has 0 record(s), expected 1", str(ctx.exception))
 
-        # 3. Zero-count manifest with empty jsonl files -> accepted (matches empty live account)
+        # 3. Manifest declares 2 memories, payload has only 1 line -> rejected
+        short_payload = self.tmp / "short-payload.zip"
+        with zipfile.ZipFile(short_payload, "w") as zf:
+            zf.writestr(
+                "manifest.json",
+                json.dumps({"schema_version": "1.0.0", "counts": {"memories": 2}}),
+            )
+            zf.writestr("memories.jsonl", '{"id":"m1"}\n')
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(short_payload)
+        self.assertIn("has 1 record(s), expected 2", str(ctx.exception))
+
+        # 4. Manifest declares 0 memories, payload has 1 non-empty line -> rejected
+        extra_payload = self.tmp / "extra-payload.zip"
+        with zipfile.ZipFile(extra_payload, "w") as zf:
+            zf.writestr(
+                "manifest.json",
+                json.dumps({"schema_version": "1.0.0", "counts": {"memories": 0}}),
+            )
+            zf.writestr("memories.jsonl", '{"id":"m1"}\n')
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(extra_payload)
+        self.assertIn("has 1 record(s), expected 0", str(ctx.exception))
+
+        # 5. Zero-count manifest with empty jsonl & absent keys -> accepted
         zero_payload = self.tmp / "zero-payload.zip"
         with zipfile.ZipFile(zero_payload, "w") as zf:
             zf.writestr(
@@ -1366,15 +1400,314 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
                             "memories": 0,
                             "relationships": 0,
                             "contexts": 0,
-                            "artifacts": 0,
                             "documents": 0,
                         },
                     }
                 ),
             )
             zf.writestr("memories.jsonl", "")
+            zf.writestr("artifacts.jsonl", '{"id":"a1"}\n')  # absent from counts -> skipped
         manifest = pb.verify_export_zip(zero_payload)
         self.assertEqual(manifest["counts"]["memories"], 0)
+
+    def test_poll_401_refresh_and_api_key_reexchange_respect_deadline(self) -> None:
+        # 1. API-key mode: poll returns 401 -> /api/v2/auth/token hangs -> bounded by --timeout
+        def api_key_401_handler(req: http.server.BaseHTTPRequestHandler) -> None:
+            if req.path == "/api/v2/auth/token":
+                threading.Event().wait(0.6)
+                _send_json(req, 200, {"status": "success", "data": {"access_token": "jwt_" + "late"}})
+            else:
+                _send_json(req, 401, {"status": "error", "error": {"message": "expired"}})
+
+        with _LocalServer(api_key_401_handler) as srv:
+            sess = pb.AuthSession(
+                api_base=srv.url,
+                auth_base=srv.url,
+                access_token="jwt_" + "old",
+                api_key="tm_" + "p_deadline_reex_key",
+                auth_mode="api_key",
+            )
+            start = time.monotonic()
+            with mock.patch("time.sleep"):
+                with self.assertRaises(pb.BackupError) as ctx:
+                    pb.poll_export_job(
+                        sess,
+                        {"id": "j-401-ak", "status": "pending"},
+                        timeout=0.15,
+                        console=pb.Console(quiet=True),
+                    )
+            elapsed = time.monotonic() - start
+            self.assertIn("timed out", str(ctx.exception))
+            self.assertLess(elapsed, 0.5)
+
+        # 2. OAuth mode: poll returns 401 -> /oauth/token hangs -> bounded by --timeout
+        def oauth_401_handler(req: http.server.BaseHTTPRequestHandler) -> None:
+            if req.path == "/oauth/token":
+                threading.Event().wait(0.6)
+                _send_json(req, 200, {"access_token": "tok_" + "late", "refresh_token": "rt_" + "2"})
+            else:
+                _send_json(req, 401, {"status": "error", "error": {"message": "expired"}})
+
+        with _LocalServer(oauth_401_handler) as srv:
+            sess = pb.AuthSession(
+                api_base=srv.url,
+                auth_base=srv.url,
+                access_token="tok_" + "old",
+                refresh_token="rt_" + "1",
+                client_id="cid-1",
+                auth_mode="oauth",
+            )
+            start = time.monotonic()
+            with mock.patch("time.sleep"):
+                with self.assertRaises(pb.BackupError) as ctx:
+                    pb.poll_export_job(
+                        sess,
+                        {"id": "j-401-oa", "status": "pending"},
+                        timeout=0.15,
+                        console=pb.Console(quiet=True),
+                    )
+            elapsed = time.monotonic() - start
+            self.assertIn("timed out", str(ctx.exception))
+            self.assertLess(elapsed, 0.5)
+
+    def test_five_same_second_publications_with_keep_two_retain_4_and_5(self) -> None:
+        pub_num = [0]
+
+        def make_numbered_zip(n: int) -> bytes:
+            buf = io.BytesIO()
+            manifest = {
+                "schema_version": "1.0.0",
+                "source_tenant_id": "pf_test_tenant",
+                "source_user_id": "00000000-0000-0000-0000-000000000001",
+                "counts": {
+                    "memories": 1,
+                    "relationships": 0,
+                    "contexts": 0,
+                    "artifacts": 0,
+                    "documents": 0,
+                },
+            }
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("manifest.json", json.dumps(manifest))
+                zf.writestr("memories.jsonl", json.dumps({"pub": n}) + "\n")
+                zf.writestr("relationships.jsonl", "")
+                zf.writestr("contexts.jsonl", "")
+                zf.writestr("artifacts.jsonl", "")
+                zf.writestr("documents.jsonl", "")
+            return buf.getvalue()
+
+        def handler(req: http.server.BaseHTTPRequestHandler) -> None:
+            body = make_numbered_zip(pub_num[0])
+            req.send_response(200)
+            req.send_header("Content-Type", "application/zip")
+            req.send_header("Content-Length", str(len(body)))
+            req.send_header("Connection", "close")
+            req.end_headers()
+            req.wfile.write(body)
+
+        out_dir = self.tmp / "same-sec-five"
+        out_dir.mkdir()
+        fixed_now = lambda: time.strptime("20261223-120000", "%Y%m%d-%H%M%S")  # noqa: E731
+
+        with _LocalServer(handler) as srv:
+            sess = pb.AuthSession(api_base=srv.url, auth_base=srv.url, access_token="tok_" + "five")
+            for idx in range(1, 6):
+                pub_num[0] = idx
+                pb.publish_export_backup(
+                    sess,
+                    {"id": f"j-{idx}", "status": "ready"},
+                    out_dir / "penfield-backup-20261223-120000.zip",
+                    rotation_dir=out_dir,
+                    keep=2,
+                    console=pb.Console(quiet=True),
+                    retries=1,
+                    now_func=fixed_now,
+                )
+
+        remaining = sorted(out_dir.glob("penfield-backup-*.zip"), key=pb._backup_sort_key)
+        self.assertEqual(
+            [p.name for p in remaining],
+            [
+                "penfield-backup-20261223-120000-4.zip",
+                "penfield-backup-20261223-120000-5.zip",
+            ],
+        )
+        pubs = []
+        for p in remaining:
+            with zipfile.ZipFile(p, "r") as zf:
+                pubs.append(json.loads(zf.read("memories.jsonl").decode("utf-8").strip())["pub"])
+        self.assertEqual(pubs, [4, 5])
+
+    def test_oauth_device_code_rfc8628_backoff_and_no_premature_expiry_poll(self) -> None:
+        clock = [0.0]
+        sleeps: list[float] = []
+        poll_times: list[float] = []
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+            clock[0] += sec
+
+        def fake_http_json_retry(url: str, **_kwargs: Any) -> tuple[int, Any, dict[str, str]]:
+            self.assertTrue(url.endswith("/oauth/device_authorization"))
+            return (
+                200,
+                {
+                    "device_code": "dev_" + "rfc8628_code",
+                    "user_code": "WXYZ-9999",
+                    "verification_uri": "https://portal.penfield.app/device",
+                    "interval": 5,
+                    "expires_in": 12,
+                },
+                {},
+            )
+
+        def fake_http_json(url: str, **_kwargs: Any) -> tuple[int, Any, dict[str, str]]:
+            self.assertTrue(url.endswith("/oauth/token"))
+            poll_times.append(clock[0])
+            if len(poll_times) == 1:
+                raise pb.NetworkError("Connection timed out")
+            return 400, {"error": "authorization_pending"}, {}
+
+        with mock.patch.object(pb, "http_json_retry", side_effect=fake_http_json_retry):
+            with mock.patch.object(pb, "http_json", side_effect=fake_http_json):
+                with mock.patch("webbrowser.open", return_value=False):
+                    with mock.patch.object(pb.time, "monotonic", side_effect=fake_monotonic):
+                        with mock.patch.object(pb.time, "sleep", side_effect=fake_sleep):
+                            with self.assertRaises(pb.BackupError) as ctx:
+                                pb.device_code_flow(
+                                    "https://auth.penfield.app",
+                                    "cid-rfc",
+                                    pb.Console(quiet=True),
+                                )
+        self.assertIn("timed out", str(ctx.exception))
+        # Must sleep full 5s before poll 1 (t=5) and full 5s after NetworkError before poll 2 (t=10),
+        # and MUST NOT sleep 2s or issue a premature 3rd poll at t=12!
+        self.assertEqual(sleeps, [5.0, 5.0])
+        self.assertEqual(poll_times, [5.0, 10.0])
+
+    def test_verify_export_zip_rejects_malformed_or_non_object_jsonl_lines(self) -> None:
+        bad_json = self.tmp / "bad-jsonl.zip"
+        with zipfile.ZipFile(bad_json, "w") as zf:
+            zf.writestr(
+                "manifest.json",
+                json.dumps({"schema_version": "1.0.0", "counts": {"memories": 1}}),
+            )
+            zf.writestr("memories.jsonl", "not valid json\n")
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(bad_json)
+        self.assertIn("not valid JSON", str(ctx.exception))
+
+        non_obj = self.tmp / "non-obj-jsonl.zip"
+        with zipfile.ZipFile(non_obj, "w") as zf:
+            zf.writestr(
+                "manifest.json",
+                json.dumps({"schema_version": "1.0.0", "counts": {"memories": 1}}),
+            )
+            zf.writestr("memories.jsonl", "[1, 2, 3]\n")
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(non_obj)
+        self.assertIn("must be a JSON object", str(ctx.exception))
+
+    def test_keep_rotation_is_account_scoped_and_preserves_other_or_unidentifiable_backups(self) -> None:
+        out_dir = self.tmp / "shared-accounts"
+        out_dir.mkdir()
+
+        # Account A older backups
+        acct_a_old1 = out_dir / "penfield-backup-20260101-000000.zip"
+        acct_a_old2 = out_dir / "penfield-backup-20260102-000000.zip"
+        acct_a_old1.write_bytes(_make_valid_export_zip_bytes(tenant_id="pf_acct_a", user_id="user_a"))
+        acct_a_old2.write_bytes(_make_valid_export_zip_bytes(tenant_id="pf_acct_a", user_id="user_a"))
+
+        # Account B backups in the SAME directory
+        acct_b_1 = out_dir / "penfield-backup-20260101-000001.zip"
+        acct_b_2 = out_dir / "penfield-backup-20260102-000001.zip"
+        acct_b_1.write_bytes(_make_valid_export_zip_bytes(tenant_id="pf_acct_b", user_id="user_b"))
+        acct_b_2.write_bytes(_make_valid_export_zip_bytes(tenant_id="pf_acct_b", user_id="user_b"))
+
+        # Unidentifiable archive (corrupt or missing identity fields)
+        unidentifiable = out_dir / "penfield-backup-20260101-000002.zip"
+        unidentifiable.write_bytes(b"not a manifest archive")
+
+        # Account A newest backup
+        acct_a_new = out_dir / "penfield-backup-20260103-000000.zip"
+        acct_a_new.write_bytes(_make_valid_export_zip_bytes(tenant_id="pf_acct_a", user_id="user_a"))
+
+        removed = pb.prune_old_backups(out_dir, keep=2, newest_path=acct_a_new)
+        self.assertEqual([p.name for p in removed], [acct_a_old1.name])
+        self.assertFalse(acct_a_old1.exists())
+        self.assertTrue(acct_a_old2.exists())
+        self.assertTrue(acct_a_new.exists())
+        # Account B and unidentifiable files MUST NOT be touched!
+        self.assertTrue(acct_b_1.exists())
+        self.assertTrue(acct_b_2.exists())
+        self.assertTrue(unidentifiable.exists())
+
+        # If newest archive itself has no account identity, prune NOTHING!
+        no_id_new = out_dir / "penfield-backup-20260104-000000.zip"
+        with zipfile.ZipFile(no_id_new, "w") as zf:
+            zf.writestr("manifest.json", json.dumps({"schema_version": "1.0.0", "counts": {}}))
+        removed_none = pb.prune_old_backups(out_dir, keep=1, newest_path=no_id_new)
+        self.assertEqual(removed_none, [])
+        self.assertTrue(acct_a_old2.exists())
+        self.assertTrue(acct_a_new.exists())
+
+    def test_rotation_unlink_failure_raises_error_after_preserving_new_backup(self) -> None:
+        out_dir = self.tmp / "unlink-fail"
+        out_dir.mkdir()
+        old_backup = out_dir / "penfield-backup-20260101-000000.zip"
+        old_backup.write_bytes(_make_valid_export_zip_bytes())
+        zip_bytes = _make_valid_export_zip_bytes()
+
+        def handler(req: http.server.BaseHTTPRequestHandler) -> None:
+            if req.path == "/api/v2/exports" and req.command == "POST":
+                _send_json(req, 202, {"status": "success", "data": {"id": "j-rot", "status": "ready"}})
+            elif req.path == "/api/v2/exports/j-rot/download":
+                req.send_response(200)
+                req.send_header("Content-Type", "application/zip")
+                req.send_header("Content-Length", str(len(zip_bytes)))
+                req.send_header("Connection", "close")
+                req.end_headers()
+                req.wfile.write(zip_bytes)
+            else:
+                _send_json(req, 404, {})
+
+        real_unlink = Path.unlink
+
+        def flaky_unlink(self_path: Path, *args: Any, **kwargs: Any) -> None:
+            if self_path.name == old_backup.name:
+                raise PermissionError("simulated read-only old backup")
+            real_unlink(self_path, *args, **kwargs)
+
+        with _LocalServer(handler) as srv:
+            with self.isolated_env():
+                pb.save_auth("cid", "tok_" + "rot", "rt", api_base=srv.url, auth_base=srv.url)
+                with mock.patch.object(Path, "unlink", flaky_unlink):
+                    with self.assertRaises(pb.BackupError) as ctx:
+                        pb.main(
+                            [
+                                "--api-base",
+                                srv.url,
+                                "--auth-base",
+                                srv.url,
+                                "-o",
+                                str(out_dir),
+                                "--keep",
+                                "1",
+                                "--quiet",
+                            ]
+                        )
+        msg = str(ctx.exception)
+        self.assertIn("failed to prune 1 older backup(s)", msg)
+        self.assertIn(old_backup.name, msg)
+        # New backup MUST remain safely published on disk!
+        published = sorted(out_dir.glob("penfield-backup-*.zip"))
+        self.assertEqual(len(published), 2)
+        for zp in published:
+            with zipfile.ZipFile(zp, "r") as zf:
+                self.assertIsNone(zf.testzip())
 
 
 if __name__ == "__main__":

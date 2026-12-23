@@ -13,6 +13,12 @@ For one-off backups, use the web portal (`portal.penfield.app` → Export). Use 
 - **Cron ergonomics** — timestamped `.zip` filenames, `--keep N` rotation (prunes only after verified success), `--quiet`, and `--timeout`
 - **Zero dependencies** — single-file Python 3.8+ standard library script
 
+## Upgrading from v1.x
+
+- **Output format:** Now writes a verified, timestamped `penfield-import`-compatible `.zip` archive (`penfield-backup-YYYYMMDD-HHMMSS.zip`) instead of a loose folder (`memories.json`, `artifacts/`, `documents/`).
+- **Default output directory:** Changed from `./penfield-backup` to `./penfield-backups`.
+- **`--resume` removed:** Exports are generated server-side via `/api/v2/exports` and downloaded atomically, replacing client-side checkpointing.
+
 ## Requirements
 
 - Python 3.8+
