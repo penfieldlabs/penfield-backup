@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import hashlib
 import http.client
 import json
 import math
@@ -876,7 +877,8 @@ def device_code_flow(
                 timeout=min(float(HTTP_TIMEOUT), remaining),
             )
         except NetworkError:
-            # RFC 8628 §3.5: wait at least `interval` (bounded by expiry) before next poll
+            # RFC 8628 §3.5: increase polling interval on connection timeout / network errors
+            interval = min(interval + 5, 60)
             continue
 
         if poll_status == 200 and isinstance(tok, dict) and isinstance(tok.get("access_token"), str):
@@ -1273,9 +1275,223 @@ def poll_export_job(
 
 
 _MANIFEST_PAYLOAD_SECTIONS = ("memories", "relationships", "contexts", "artifacts", "documents")
+_MAX_ZIP_RECORD_BYTES = 16 * 1024 * 1024
+_MEMORY_CONTENT_LIMIT = 10_000
+_SCHEMA_VERSION_RE = re.compile(r"1\.\d+(?:\.\d+)?")
+_UUID_TEXT_RE = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+_MEMORY_TYPES = frozenset(
+    {
+        "fact",
+        "insight",
+        "conversation",
+        "correction",
+        "reference",
+        "task",
+        "checkpoint",
+        "identity_core",
+        "personality_trait",
+        "relationship",
+        "strategy",
+    }
+)
+_SOURCE_TYPES = frozenset(
+    {
+        "direct_input",
+        "document_upload",
+        "web_scrape",
+        "api_import",
+        "conversation",
+        "reflection",
+        "checkpoint",
+        "checkpoint_recall",
+    }
+)
+_DIRECTION_TYPES = frozenset({"DIRECTED", "BIDIRECTIONAL", "INVERSE_PAIRED"})
+_WINDOWS_RESERVED = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
+        "LPT9",
+    }
+)
 
 
-_MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+def _validate_archive_path(name: str) -> bool:
+    """Mirror penfield_import._validate_path() safety checks."""
+    if "\x00" in name or ":" in name:
+        return False
+    if len(name.encode("utf-8")) > 1024:
+        return False
+    normalized = name.replace("\\", "/")
+    segments = [s for s in normalized.split("/") if s]
+    for segment in segments:
+        if segment == "..":
+            return False
+        base = segment.split(".")[0].rstrip(" ").upper()
+        if base in _WINDOWS_RESERVED:
+            return False
+    return True
+
+
+def _normalize_tag(tag: str) -> str:
+    allowed = re.sub(r"[^a-z0-9-]", "", tag.lower().replace(" ", "-").replace("_", "-"))
+    return re.sub(r"-{2,}", "-", allowed)
+
+
+def _zip_document_entry(source_id: str, filename: str) -> str:
+    extension = filename.rpartition(".")[2] if "." in filename else ""
+    return f"documents/{source_id}/original" + (f".{extension}" if extension else "")
+
+
+def _read_strict_zip_json(data: bytes) -> Any:
+    """Parse UTF-8 JSON rejecting duplicate object keys and NaN/Infinity constants."""
+
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        record: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in record:
+                raise ValueError(f"duplicate JSON field {key!r}")
+            record[key] = value
+        return record
+
+    def invalid_number(value: str) -> Any:
+        raise ValueError(f"invalid JSON number {value}")
+
+    return json.loads(
+        data.decode("utf-8"),
+        object_pairs_hook=unique_keys,
+        parse_constant=invalid_number,
+    )
+
+
+def _iter_zip_records(zf: zipfile.ZipFile, section: str) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Stream `<section>.jsonl` enforcing the 16 MiB line limit and strict JSON object parsing."""
+    with zf.open(f"{section}.jsonl", "r") as stream:
+        limit = _MAX_ZIP_RECORD_BYTES
+        lines = iter(lambda: stream.readline(limit + 1), b"")
+        for line_number, line in enumerate(lines, start=1):
+            if len(line) > limit:
+                raise BackupError(f"{section}.jsonl line {line_number} exceeds {limit} bytes.")
+            if not line.strip():
+                continue
+            try:
+                rec = _read_strict_zip_json(line)
+                if not isinstance(rec, dict):
+                    raise ValueError("expected a JSON object")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                raise BackupError(f"{section}.jsonl line {line_number}: {exc}") from exc
+            yield line_number, rec
+
+
+def _validate_zip_record(section: str, rec: dict[str, Any]) -> str:
+    """Validate a single JSONL record identically to penfield_import 2.0.1."""
+    required: dict[str, tuple[str, ...]] = {
+        "memories": ("id", "content"),
+        "relationships": ("id", "from_id", "to_id", "relationship_type"),
+        "contexts": ("id", "name"),
+        "artifacts": ("path",),
+        "documents": ("id", "filename"),
+    }
+    for key in required[section]:
+        if not isinstance(rec.get(key), str) or (key != "content" and not rec[key].strip()):
+            raise ValueError(f"invalid or missing {key}")
+
+    for key in ("memory_ids", "tags"):
+        if rec.get(key) is not None and not (
+            isinstance(rec[key], list) and all(isinstance(v, str) for v in rec[key])
+        ):
+            raise ValueError(f"invalid {key}")
+
+    for key in (
+        "memory_type",
+        "source_type",
+        "direction_type",
+        "inverse_type",
+        "description",
+        "content_type",
+    ):
+        if rec.get(key) is not None and not isinstance(rec[key], str):
+            raise ValueError(f"invalid {key}")
+
+    for key in ("confidence", "importance", "strength"):
+        if rec.get(key) is not None and (
+            type(rec[key]) not in (int, float) or not 0 <= rec[key] <= 1
+        ):
+            raise ValueError(f"invalid {key}; expected a number from 0 to 1")
+
+    for key, allowed in (
+        ("memory_type", _MEMORY_TYPES),
+        ("source_type", _SOURCE_TYPES),
+        ("direction_type", _DIRECTION_TYPES),
+    ):
+        if rec.get(key) is not None and rec[key] not in allowed:
+            raise ValueError(f"unsupported {key}: {rec[key]!r}")
+
+    if section == "memories" and rec.get("memory_type") != "identity_core":
+        if not 1 <= len(rec["content"]) <= _MEMORY_CONTENT_LIMIT:
+            raise ValueError("memory content outside the 1-10,000 character limit")
+        tags = rec.get("tags") or []
+        if len(tags) > 10 or any(not 1 <= len(_normalize_tag(tag)) <= 50 for tag in tags):
+            raise ValueError("invalid tags (maximum 10, each 1-50 normalized characters)")
+
+    if section == "relationships":
+        left, right = rec["from_id"], rec["to_id"]
+        if left == right or (_UUID_TEXT_RE.fullmatch(left) and left.lower() == right.lower()):
+            raise ValueError("self-relationships cannot be restored")
+        if "traversal_properties" in rec and not isinstance(rec["traversal_properties"], dict):
+            raise ValueError("invalid traversal_properties; expected an object")
+
+    if rec.get("direction_type") == "INVERSE_PAIRED" and not rec.get("inverse_type"):
+        raise ValueError("inverse_type required for INVERSE_PAIRED")
+
+    if section == "contexts" and "memory_count" in rec and (
+        type(rec["memory_count"]) is not int
+        or rec["memory_count"] != len(rec.get("memory_ids") or [])
+    ):
+        raise ValueError("memory_count does not match memory_ids")
+
+    for key in ("metadata", "checkpoint_metadata", "evidence"):
+        if rec.get(key) is not None and not isinstance(rec[key], dict):
+            raise ValueError(f"invalid {key}")
+
+    for field_name in ("size_bytes", "file_size"):
+        if field_name in rec and (type(rec[field_name]) is not int or rec[field_name] < 0):
+            raise ValueError(f"invalid {field_name}")
+
+    if section == "artifacts":
+        if not _validate_archive_path(rec["path"]):
+            raise ValueError("invalid path")
+
+    if section == "documents":
+        for key in ("filename", "id"):
+            if "/" in rec[key] or "\\" in rec[key] or not _validate_archive_path(rec[key]):
+                raise ValueError(f"invalid {key}")
+        if "mime_type" in rec and (
+            not isinstance(rec["mime_type"], str)
+            or any(c in rec["mime_type"] for c in "\r\n")
+        ):
+            raise ValueError("invalid mime_type")
+
+    return rec["path" if section == "artifacts" else "id"]
 
 
 def _manifest_account_identity(manifest: Any) -> tuple[str, str] | None:
@@ -1302,9 +1518,9 @@ def _read_archive_account_identity(zip_path: Path) -> tuple[str, str] | None:
             if "manifest.json" not in zf.namelist():
                 return None
             info = zf.getinfo("manifest.json")
-            if info.file_size > _MAX_MANIFEST_BYTES:
+            if info.file_size > _MAX_ZIP_RECORD_BYTES:
                 return None
-            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            manifest = _read_strict_zip_json(zf.read("manifest.json"))
             return _manifest_account_identity(manifest)
     except (
         zipfile.BadZipFile,
@@ -1319,80 +1535,101 @@ def _read_archive_account_identity(zip_path: Path) -> tuple[str, str] | None:
         return None
 
 
-def _validate_and_count_jsonl(zf: zipfile.ZipFile, member: str) -> int:
-    """Stream a JSONL member and verify every non-empty line is a JSON object."""
-    count = 0
-    with zf.open(member, "r") as handle:
-        for line_no, raw_line in enumerate(handle, start=1):
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                parsed = json.loads(stripped.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-                raise BackupError(
-                    f"Export ZIP payload {member} line {line_no} is not valid JSON: {exc}"
-                ) from exc
-            if not isinstance(parsed, dict):
-                raise BackupError(
-                    f"Export ZIP payload {member} line {line_no} must be a JSON object."
-                )
-            count += 1
-    return count
-
-
 def verify_export_zip(zip_path: Path) -> dict[str, Any]:
-    """Verify ZIP integrity (non-empty, testzip() is None, valid manifest.json & JSONL payloads)."""
+    """Verify export ZIP matches penfield-import 2.0.1 archive contract before promotion/rotation."""
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            names = zf.namelist()
-            if not names:
+            infolist = zf.infolist()
+            if not infolist:
                 raise BackupError("Downloaded ZIP archive is empty.")
-            bad_member = zf.testzip()
-            if bad_member is not None:
-                raise BackupError(f"Corrupt ZIP archive (CRC check failed on {bad_member}).")
-            name_set = set(names)
-            if "manifest.json" not in name_set:
+            names = {info.filename for info in infolist}
+            if len(names) != len(infolist):
+                raise BackupError("Downloaded ZIP archive contains duplicate member names.")
+            if "manifest.json" not in names:
                 raise BackupError("Downloaded ZIP archive is missing manifest.json.")
+            if zf.getinfo("manifest.json").file_size > _MAX_ZIP_RECORD_BYTES:
+                raise BackupError("Export manifest.json exceeds the 16 MiB record size limit.")
             try:
-                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                manifest = _read_strict_zip_json(zf.read("manifest.json"))
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-                raise BackupError(f"Export manifest.json is not valid JSON: {exc}") from exc
+                raise BackupError(f"Export manifest.json is not valid UTF-8 JSON: {exc}") from exc
             if not isinstance(manifest, dict):
                 raise BackupError("Export manifest.json must be a JSON object.")
 
-            if "counts" in manifest:
-                counts = manifest["counts"]
-                if not isinstance(counts, dict):
-                    raise BackupError("Export manifest.json has invalid counts field.")
-                for section in _MANIFEST_PAYLOAD_SECTIONS:
-                    if section not in counts or counts[section] is None:
-                        continue
-                    count_val = counts[section]
-                    if type(count_val) is not int or count_val < 0:
-                        raise BackupError(
-                            f"Export manifest.json has invalid count for {section!r}."
-                        )
-                    member = f"{section}.jsonl"
-                    if count_val == 0:
-                        if member in name_set:
-                            actual = _validate_and_count_jsonl(zf, member)
-                            if actual != 0:
-                                raise BackupError(
-                                    f"Export ZIP payload {member} has {actual} record(s), "
-                                    f"expected 0 from manifest."
-                                )
-                    else:
-                        if member not in name_set:
-                            raise BackupError(
-                                f"Export ZIP is missing {member} (manifest declares {count_val} {section})."
-                            )
-                        actual = _validate_and_count_jsonl(zf, member)
-                        if actual != count_val:
-                            raise BackupError(
-                                f"Export ZIP payload {member} has {actual} record(s), "
-                                f"expected {count_val} from manifest."
-                            )
+            version = manifest.get("schema_version")
+            if not isinstance(version, str) or not _SCHEMA_VERSION_RE.fullmatch(version):
+                raise BackupError(
+                    f"Unsupported export schema_version: {version!r} (expected 1.x)."
+                )
+            counts = manifest.get("counts")
+            if not isinstance(counts, dict):
+                raise BackupError("Export manifest.json is missing counts.")
+            source_tenant_id = manifest.get("source_tenant_id")
+            if not isinstance(source_tenant_id, str) or not source_tenant_id:
+                raise BackupError("Export manifest.json is missing source_tenant_id.")
+
+            for section in _MANIFEST_PAYLOAD_SECTIONS:
+                if f"{section}.jsonl" not in names:
+                    raise BackupError(
+                        f"Downloaded ZIP archive is missing required file: {section}.jsonl"
+                    )
+
+            memory_keys: set[str] = set()
+            uuid_keys: set[str] = set()
+            for section in _MANIFEST_PAYLOAD_SECTIONS:
+                seen: set[str] = set()
+                for line_no, record in _iter_zip_records(zf, section):
+                    try:
+                        key = _validate_zip_record(section, record)
+                        if key in seen or (section == "contexts" and key in memory_keys):
+                            raise ValueError(f"duplicate source key {key!r}")
+                        seen.add(key)
+                        if section in ("contexts", "memories") and _UUID_TEXT_RE.fullmatch(key):
+                            lower_uuid = key.lower()
+                            if lower_uuid in uuid_keys:
+                                raise ValueError(f"duplicate UUID source key {key!r}")
+                            uuid_keys.add(lower_uuid)
+                        if section in ("artifacts", "documents"):
+                            if section == "artifacts":
+                                entry = "artifacts" + key
+                            else:
+                                entry = _zip_document_entry(key, record["filename"])
+                            if entry not in names:
+                                raise ValueError(f"missing blob {entry!r}")
+                            size = zf.getinfo(entry).file_size
+                            for field_name in ("size_bytes", "file_size"):
+                                if field_name in record and record[field_name] != size:
+                                    raise ValueError(f"{field_name} does not match {entry!r}")
+                            if "sha256" in record:
+                                digest = hashlib.sha256()
+                                with zf.open(entry, "r") as blob:
+                                    for chunk in iter(lambda: blob.read(1024 * 1024), b""):
+                                        digest.update(chunk)
+                                if (
+                                    not isinstance(record["sha256"], str)
+                                    or record["sha256"].lower() != digest.hexdigest()
+                                ):
+                                    raise ValueError(f"sha256 does not match {entry!r}")
+                    except ValueError as exc:
+                        raise BackupError(f"{section}.jsonl line {line_no}: {exc}") from exc
+
+                if section == "memories":
+                    memory_keys = seen
+
+                expected_count = counts.get(section)
+                if type(expected_count) is not int or expected_count < 0:
+                    raise BackupError(
+                        f"Export manifest.json has invalid or missing count for {section!r}."
+                    )
+                if len(seen) != expected_count:
+                    raise BackupError(
+                        f"Count mismatch in {section}.jsonl: manifest declares "
+                        f"{expected_count}, file has {len(seen)} record(s)."
+                    )
+
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                raise BackupError(f"Corrupt ZIP archive (CRC check failed on {bad_member}).")
             return manifest
     except (zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError, OSError) as exc:
         raise BackupError(f"Downloaded file is not a valid ZIP archive: {exc}") from exc

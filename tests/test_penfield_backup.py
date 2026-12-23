@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.client
 import http.server
 import io
@@ -64,6 +65,107 @@ def _make_valid_export_zip_bytes(
         zf.writestr("contexts.jsonl", "")
         zf.writestr("artifacts.jsonl", "")
         zf.writestr("documents.jsonl", "")
+    return buf.getvalue()
+
+
+def _make_full_export_zip_bytes(
+    *,
+    tenant_id: str = "pf_test_tenant",
+    user_id: str = "00000000-0000-0000-0000-000000000001",
+    include_doc_blob: bool = True,
+    include_artifact_blob: bool = True,
+    doc_size_override: int | None = None,
+    doc_sha256_override: str | None = None,
+) -> bytes:
+    """Build a complete 5-section export ZIP with memory, relationship, context, artifact, and document."""
+    art_bytes = b"# Notes\nHello artifact.\n"
+    doc_bytes = b"%PDF-1.4\n% synthetic binary document\n"
+    art_sha = hashlib.sha256(art_bytes).hexdigest()
+    doc_sha = (
+        doc_sha256_override
+        if doc_sha256_override is not None
+        else hashlib.sha256(doc_bytes).hexdigest()
+    )
+    doc_size = doc_size_override if doc_size_override is not None else len(doc_bytes)
+
+    manifest = {
+        "schema_version": "1.0.0",
+        "exported_at": "2026-12-23T00:00:00Z",
+        "source_tenant_id": tenant_id,
+        "source_user_id": user_id,
+        "counts": {
+            "memories": 2,
+            "relationships": 1,
+            "contexts": 1,
+            "artifacts": 1,
+            "documents": 1,
+        },
+        "producer": "penfield-api",
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps(manifest))
+        zf.writestr(
+            "memories.jsonl",
+            json.dumps({"id": "m1", "content": "hello", "memory_type": "fact", "tags": ["alpha"]})
+            + "\n"
+            + json.dumps({"id": "m2", "content": "world", "memory_type": "insight"})
+            + "\n",
+        )
+        zf.writestr(
+            "relationships.jsonl",
+            json.dumps(
+                {
+                    "id": "r1",
+                    "from_id": "m1",
+                    "to_id": "m2",
+                    "relationship_type": "supports",
+                    "direction_type": "DIRECTED",
+                }
+            )
+            + "\n",
+        )
+        zf.writestr(
+            "contexts.jsonl",
+            json.dumps(
+                {
+                    "id": "ctx-1",
+                    "name": "Project Notes",
+                    "memory_ids": ["m1", "m2"],
+                    "memory_count": 2,
+                }
+            )
+            + "\n",
+        )
+        zf.writestr(
+            "artifacts.jsonl",
+            json.dumps(
+                {
+                    "path": "/notes/readme.md",
+                    "content_type": "text/markdown",
+                    "size_bytes": len(art_bytes),
+                    "sha256": art_sha,
+                }
+            )
+            + "\n",
+        )
+        zf.writestr(
+            "documents.jsonl",
+            json.dumps(
+                {
+                    "id": "doc-1",
+                    "filename": "report.pdf",
+                    "mime_type": "application/pdf",
+                    "size_bytes": doc_size,
+                    "sha256": doc_sha,
+                }
+            )
+            + "\n",
+        )
+        if include_artifact_blob:
+            zf.writestr("artifacts/notes/readme.md", art_bytes)
+        if include_doc_blob:
+            zf.writestr("documents/doc-1/original.pdf", doc_bytes)
     return buf.getvalue()
 
 
@@ -1340,75 +1442,309 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
         self.assertTrue(dest.is_file())
         self.assertEqual(list(self.tmp.glob("*.part")), [])
 
+    def _write_archive(self, name: str, files: dict[str, bytes | str]) -> Path:
+        path = self.tmp / name
+        with zipfile.ZipFile(path, "w") as zf:
+            for member, content in files.items():
+                zf.writestr(member, content)
+        return path
+
+    def _base_empty_files(self) -> dict[str, bytes | str]:
+        return {
+            "manifest.json": json.dumps(
+                {
+                    "schema_version": "1.0.0",
+                    "source_tenant_id": "pf_test_tenant",
+                    "counts": {
+                        "memories": 0,
+                        "relationships": 0,
+                        "contexts": 0,
+                        "artifacts": 0,
+                        "documents": 0,
+                    },
+                }
+            ),
+            "memories.jsonl": "",
+            "relationships.jsonl": "",
+            "contexts.jsonl": "",
+            "artifacts.jsonl": "",
+            "documents.jsonl": "",
+        }
+
     def test_verify_export_zip_validates_manifest_declared_payloads(self) -> None:
-        # 1. Missing memories.jsonl when manifest declares memories: 1 -> rejected
-        missing_payload = self.tmp / "missing-payload.zip"
-        with zipfile.ZipFile(missing_payload, "w") as zf:
-            zf.writestr(
-                "manifest.json",
-                json.dumps({"schema_version": "1.0.0", "counts": {"memories": 1}}),
-            )
-        with self.assertRaises(pb.BackupError) as ctx:
-            pb.verify_export_zip(missing_payload)
-        self.assertIn("missing memories.jsonl", str(ctx.exception))
+        # 1. Full 5-section archive (memory, relationship, context, artifact+blob, doc+blob) passes
+        full_zip = self.tmp / "full-valid.zip"
+        full_zip.write_bytes(_make_full_export_zip_bytes())
+        manifest = pb.verify_export_zip(full_zip)
+        self.assertEqual(manifest["counts"]["documents"], 1)
 
-        # 2. Empty memories.jsonl when manifest declares memories: 1 -> rejected
-        empty_payload = self.tmp / "empty-payload.zip"
-        with zipfile.ZipFile(empty_payload, "w") as zf:
-            zf.writestr(
-                "manifest.json",
-                json.dumps({"schema_version": "1.0.0", "counts": {"memories": 1}}),
-            )
-            zf.writestr("memories.jsonl", "   \n")
+        # 2. Missing required empty JSONL file (documents.jsonl omitted even when count == 0) -> rejected
+        files_missing_empty = self._base_empty_files()
+        del files_missing_empty["documents.jsonl"]
+        p_missing_empty = self._write_archive("missing-empty-jsonl.zip", files_missing_empty)
         with self.assertRaises(pb.BackupError) as ctx:
-            pb.verify_export_zip(empty_payload)
-        self.assertIn("has 0 record(s), expected 1", str(ctx.exception))
+            pb.verify_export_zip(p_missing_empty)
+        self.assertIn("missing required file: documents.jsonl", str(ctx.exception))
 
-        # 3. Manifest declares 2 memories, payload has only 1 line -> rejected
-        short_payload = self.tmp / "short-payload.zip"
-        with zipfile.ZipFile(short_payload, "w") as zf:
-            zf.writestr(
-                "manifest.json",
-                json.dumps({"schema_version": "1.0.0", "counts": {"memories": 2}}),
-            )
-            zf.writestr("memories.jsonl", '{"id":"m1"}\n')
+        # 3. Missing manifest.json counts dict -> rejected
+        files_no_counts = self._base_empty_files()
+        files_no_counts["manifest.json"] = json.dumps(
+            {"schema_version": "1.0.0", "source_tenant_id": "pf_test_tenant"}
+        )
+        p_no_counts = self._write_archive("missing-counts.zip", files_no_counts)
         with self.assertRaises(pb.BackupError) as ctx:
-            pb.verify_export_zip(short_payload)
-        self.assertIn("has 1 record(s), expected 2", str(ctx.exception))
+            pb.verify_export_zip(p_no_counts)
+        self.assertIn("missing counts", str(ctx.exception))
 
-        # 4. Manifest declares 0 memories, payload has 1 non-empty line -> rejected
-        extra_payload = self.tmp / "extra-payload.zip"
-        with zipfile.ZipFile(extra_payload, "w") as zf:
-            zf.writestr(
-                "manifest.json",
-                json.dumps({"schema_version": "1.0.0", "counts": {"memories": 0}}),
-            )
-            zf.writestr("memories.jsonl", '{"id":"m1"}\n')
+        # 4. Missing a single section count key in manifest.json -> rejected
+        files_missing_key = self._base_empty_files()
+        files_missing_key["manifest.json"] = json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "source_tenant_id": "pf_test_tenant",
+                "counts": {"memories": 0, "relationships": 0, "contexts": 0, "artifacts": 0},
+            }
+        )
+        p_missing_key = self._write_archive("missing-count-key.zip", files_missing_key)
         with self.assertRaises(pb.BackupError) as ctx:
-            pb.verify_export_zip(extra_payload)
-        self.assertIn("has 1 record(s), expected 0", str(ctx.exception))
+            pb.verify_export_zip(p_missing_key)
+        self.assertIn("invalid or missing count for 'documents'", str(ctx.exception))
 
-        # 5. Zero-count manifest with empty jsonl & absent keys -> accepted
-        zero_payload = self.tmp / "zero-payload.zip"
-        with zipfile.ZipFile(zero_payload, "w") as zf:
-            zf.writestr(
-                "manifest.json",
-                json.dumps(
-                    {
-                        "schema_version": "1.0.0",
-                        "counts": {
-                            "memories": 0,
-                            "relationships": 0,
-                            "contexts": 0,
-                            "documents": 0,
-                        },
-                    }
-                ),
-            )
-            zf.writestr("memories.jsonl", "")
-            zf.writestr("artifacts.jsonl", '{"id":"a1"}\n')  # absent from counts -> skipped
-        manifest = pb.verify_export_zip(zero_payload)
+        # 5. Empty memories.jsonl when manifest declares memories: 1 -> rejected
+        files_empty = self._base_empty_files()
+        files_empty["manifest.json"] = json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "source_tenant_id": "pf_test_tenant",
+                "counts": {
+                    "memories": 1,
+                    "relationships": 0,
+                    "contexts": 0,
+                    "artifacts": 0,
+                    "documents": 0,
+                },
+            }
+        )
+        files_empty["memories.jsonl"] = "   \n"
+        p_empty = self._write_archive("empty-payload.zip", files_empty)
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(p_empty)
+        self.assertIn("manifest declares 1, file has 0", str(ctx.exception))
+
+        # 6. Manifest declares 2 memories, payload has only 1 -> rejected
+        files_short = self._base_empty_files()
+        files_short["manifest.json"] = json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "source_tenant_id": "pf_test_tenant",
+                "counts": {
+                    "memories": 2,
+                    "relationships": 0,
+                    "contexts": 0,
+                    "artifacts": 0,
+                    "documents": 0,
+                },
+            }
+        )
+        files_short["memories.jsonl"] = '{"id":"m1","content":"hello"}\n'
+        p_short = self._write_archive("short-payload.zip", files_short)
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(p_short)
+        self.assertIn("manifest declares 2, file has 1", str(ctx.exception))
+
+        # 7. Manifest declares 0 memories, payload has 1 -> rejected
+        files_extra = self._base_empty_files()
+        files_extra["memories.jsonl"] = '{"id":"m1","content":"hello"}\n'
+        p_extra = self._write_archive("extra-payload.zip", files_extra)
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(p_extra)
+        self.assertIn("manifest declares 0, file has 1", str(ctx.exception))
+
+        # 8. Zero-count manifest with all 5 empty jsonl files -> accepted (matches empty live account)
+        p_zero = self._write_archive("zero-payload.zip", self._base_empty_files())
+        manifest = pb.verify_export_zip(p_zero)
         self.assertEqual(manifest["counts"]["memories"], 0)
+
+    def test_verify_export_zip_importer_parity_rejections(self) -> None:
+        # 1. Invalid relationship fields (legacy source/target instead of from_id/to_id/relationship_type)
+        files_bad_rel = self._base_empty_files()
+        files_bad_rel["manifest.json"] = json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "source_tenant_id": "pf_test_tenant",
+                "counts": {
+                    "memories": 0,
+                    "relationships": 1,
+                    "contexts": 0,
+                    "artifacts": 0,
+                    "documents": 0,
+                },
+            }
+        )
+        files_bad_rel["relationships.jsonl"] = '{"id":"r1","source":"m1","target":"m2"}\n'
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(self._write_archive("bad-rel-fields.zip", files_bad_rel))
+        self.assertIn("from_id", str(ctx.exception))
+
+        # 2. Self-relationship (including case-insensitive UUID match) -> rejected
+        files_self_rel = dict(files_bad_rel)
+        files_self_rel["relationships.jsonl"] = (
+            '{"id":"r1","from_id":"AAAAAAAA-1111-2222-3333-444444444444",'
+            '"to_id":"aaaaaaaa-1111-2222-3333-444444444444","relationship_type":"supports"}\n'
+        )
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(self._write_archive("self-rel.zip", files_self_rel))
+        self.assertIn("self-relationships", str(ctx.exception))
+
+        # 3. Duplicate memory IDs -> rejected
+        files_dup_id = self._base_empty_files()
+        files_dup_id["manifest.json"] = json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "source_tenant_id": "pf_test_tenant",
+                "counts": {
+                    "memories": 2,
+                    "relationships": 0,
+                    "contexts": 0,
+                    "artifacts": 0,
+                    "documents": 0,
+                },
+            }
+        )
+        files_dup_id["memories.jsonl"] = (
+            '{"id":"m1","content":"one"}\n{"id":"m1","content":"two"}\n'
+        )
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(self._write_archive("dup-mem-id.zip", files_dup_id))
+        self.assertIn("duplicate source key", str(ctx.exception))
+
+        # 4. Duplicate case-insensitive UUIDs across memories -> rejected
+        files_dup_uuid = dict(files_dup_id)
+        files_dup_uuid["memories.jsonl"] = (
+            '{"id":"AAAAAAAA-1111-2222-3333-444444444444","content":"one"}\n'
+            '{"id":"aaaaaaaa-1111-2222-3333-444444444444","content":"two"}\n'
+        )
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(self._write_archive("dup-uuid.zip", files_dup_uuid))
+        self.assertIn("duplicate UUID source key", str(ctx.exception))
+
+        # 5. Missing artifact blob, missing doc blob, size mismatch, sha256 mismatch -> all rejected
+        for label, bad_bytes, expected_msg in (
+            ("missing-artifact", _make_full_export_zip_bytes(include_artifact_blob=False), "missing blob"),
+            ("missing-doc", _make_full_export_zip_bytes(include_doc_blob=False), "missing blob"),
+            ("bad-doc-size", _make_full_export_zip_bytes(doc_size_override=9999), "size_bytes"),
+            ("bad-doc-sha", _make_full_export_zip_bytes(doc_sha256_override="0" * 64), "sha256"),
+        ):
+            with self.subTest(case=label):
+                p = self.tmp / f"{label}.zip"
+                p.write_bytes(bad_bytes)
+                with self.assertRaises(pb.BackupError) as ctx:
+                    pb.verify_export_zip(p)
+                self.assertIn(expected_msg, str(ctx.exception))
+
+        # 6. Duplicate ZIP member name -> rejected
+        dup_member = self.tmp / "dup-member.zip"
+        with zipfile.ZipFile(dup_member, "w") as zf:
+            for k, v in self._base_empty_files().items():
+                zf.writestr(k, v)
+            zf.writestr("memories.jsonl", "")
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(dup_member)
+        self.assertIn("duplicate member names", str(ctx.exception))
+
+        # 7. Duplicate JSON key and NaN constant -> rejected
+        files_dup_json = self._base_empty_files()
+        files_dup_json["manifest.json"] = (
+            '{"schema_version":"1.0.0","schema_version":"1.0.0","source_tenant_id":"t","counts":{}}'
+        )
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(self._write_archive("dup-json-key.zip", files_dup_json))
+        self.assertIn("duplicate JSON field", str(ctx.exception))
+
+        files_nan = self._base_empty_files()
+        files_nan["manifest.json"] = json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "source_tenant_id": "pf_test_tenant",
+                "counts": {
+                    "memories": 1,
+                    "relationships": 0,
+                    "contexts": 0,
+                    "artifacts": 0,
+                    "documents": 0,
+                },
+            }
+        )
+        files_nan["memories.jsonl"] = '{"id":"m1","content":"ok","confidence":NaN}\n'
+        with self.assertRaises(pb.BackupError) as ctx:
+            pb.verify_export_zip(self._write_archive("nan-json.zip", files_nan))
+        self.assertIn("invalid JSON number", str(ctx.exception))
+
+    def test_missing_document_blob_preserves_keep_and_exact_latest_zip(self) -> None:
+        bad_zip = _make_full_export_zip_bytes(include_doc_blob=False)
+        good_zip = _make_full_export_zip_bytes(include_doc_blob=True)
+
+        def bad_handler(req: http.server.BaseHTTPRequestHandler) -> None:
+            if req.path == "/api/v2/exports" and req.command == "POST":
+                _send_json(
+                    req, 202, {"status": "success", "data": {"id": "j-missing-doc", "status": "ready"}}
+                )
+            elif req.path == "/api/v2/exports/j-missing-doc/download":
+                req.send_response(200)
+                req.send_header("Content-Type", "application/zip")
+                req.send_header("Content-Length", str(len(bad_zip)))
+                req.send_header("Connection", "close")
+                req.end_headers()
+                req.wfile.write(bad_zip)
+            else:
+                _send_json(req, 404, {})
+
+        with _LocalServer(bad_handler) as srv:
+            with self.isolated_env():
+                pb.save_auth("cid", "tok_" + "bad", "rt", api_base=srv.url, auth_base=srv.url)
+
+                # 1. Directory mode with --keep 1 preserves prior valid backup untouched
+                out_dir = self.tmp / "keep1-preserve"
+                out_dir.mkdir()
+                prior = out_dir / "penfield-backup-20260101-000000.zip"
+                prior.write_bytes(good_zip)
+                with self.assertRaises(pb.BackupError) as ctx:
+                    pb.main(
+                        [
+                            "--api-base",
+                            srv.url,
+                            "--auth-base",
+                            srv.url,
+                            "-o",
+                            str(out_dir),
+                            "--keep",
+                            "1",
+                            "--quiet",
+                        ]
+                    )
+                self.assertIn("missing blob", str(ctx.exception))
+                self.assertTrue(prior.exists())
+                self.assertEqual(prior.read_bytes(), good_zip)
+                self.assertEqual(list(out_dir.glob("*.part")), [])
+
+                # 2. Exact -o latest.zip mode does NOT overwrite existing valid latest.zip
+                latest = self.tmp / "latest.zip"
+                latest.write_bytes(good_zip)
+                with self.assertRaises(pb.BackupError) as ctx:
+                    pb.main(
+                        [
+                            "--api-base",
+                            srv.url,
+                            "--auth-base",
+                            srv.url,
+                            "-o",
+                            str(latest),
+                            "--quiet",
+                        ]
+                    )
+                self.assertIn("missing blob", str(ctx.exception))
+                self.assertEqual(latest.read_bytes(), good_zip)
+                self.assertEqual(list(self.tmp.glob("*.part")), [])
 
     def test_poll_401_refresh_and_api_key_reexchange_respect_deadline(self) -> None:
         # 1. API-key mode: poll returns 401 -> /api/v2/auth/token hangs -> bounded by --timeout
@@ -1489,7 +1825,10 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
             }
             with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("manifest.json", json.dumps(manifest))
-                zf.writestr("memories.jsonl", json.dumps({"pub": n}) + "\n")
+                zf.writestr(
+                    "memories.jsonl",
+                    json.dumps({"id": f"m-{n}", "content": f"pub-{n}", "memory_type": "fact"}) + "\n",
+                )
                 zf.writestr("relationships.jsonl", "")
                 zf.writestr("contexts.jsonl", "")
                 zf.writestr("artifacts.jsonl", "")
@@ -1535,8 +1874,8 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
         pubs = []
         for p in remaining:
             with zipfile.ZipFile(p, "r") as zf:
-                pubs.append(json.loads(zf.read("memories.jsonl").decode("utf-8").strip())["pub"])
-        self.assertEqual(pubs, [4, 5])
+                pubs.append(json.loads(zf.read("memories.jsonl").decode("utf-8").strip())["content"])
+        self.assertEqual(pubs, ["pub-4", "pub-5"])
 
     def test_oauth_device_code_rfc8628_backoff_and_no_premature_expiry_poll(self) -> None:
         clock = [0.0]
@@ -1559,7 +1898,7 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
                     "user_code": "WXYZ-9999",
                     "verification_uri": "https://portal.penfield.app/device",
                     "interval": 5,
-                    "expires_in": 12,
+                    "expires_in": 17,
                 },
                 {},
             )
@@ -1583,33 +1922,36 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
                                     pb.Console(quiet=True),
                                 )
         self.assertIn("timed out", str(ctx.exception))
-        # Must sleep full 5s before poll 1 (t=5) and full 5s after NetworkError before poll 2 (t=10),
-        # and MUST NOT sleep 2s or issue a premature 3rd poll at t=12!
-        self.assertEqual(sleeps, [5.0, 5.0])
-        self.assertEqual(poll_times, [5.0, 10.0])
+        # Must sleep 5s before poll 1 (t=5), INCREASE interval to 10s after NetworkError (t=15),
+        # and MUST NOT sleep 2s or issue a premature 3rd poll at t=17!
+        self.assertEqual(sleeps, [5.0, 10.0])
+        self.assertEqual(poll_times, [5.0, 15.0])
 
     def test_verify_export_zip_rejects_malformed_or_non_object_jsonl_lines(self) -> None:
-        bad_json = self.tmp / "bad-jsonl.zip"
-        with zipfile.ZipFile(bad_json, "w") as zf:
-            zf.writestr(
-                "manifest.json",
-                json.dumps({"schema_version": "1.0.0", "counts": {"memories": 1}}),
-            )
-            zf.writestr("memories.jsonl", "not valid json\n")
+        files_bad = self._base_empty_files()
+        files_bad["manifest.json"] = json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "source_tenant_id": "pf_test_tenant",
+                "counts": {
+                    "memories": 1,
+                    "relationships": 0,
+                    "contexts": 0,
+                    "artifacts": 0,
+                    "documents": 0,
+                },
+            }
+        )
+        files_bad["memories.jsonl"] = "not valid json\n"
         with self.assertRaises(pb.BackupError) as ctx:
-            pb.verify_export_zip(bad_json)
-        self.assertIn("not valid JSON", str(ctx.exception))
+            pb.verify_export_zip(self._write_archive("bad-jsonl.zip", files_bad))
+        self.assertIn("memories.jsonl line 1", str(ctx.exception))
 
-        non_obj = self.tmp / "non-obj-jsonl.zip"
-        with zipfile.ZipFile(non_obj, "w") as zf:
-            zf.writestr(
-                "manifest.json",
-                json.dumps({"schema_version": "1.0.0", "counts": {"memories": 1}}),
-            )
-            zf.writestr("memories.jsonl", "[1, 2, 3]\n")
+        files_non_obj = dict(files_bad)
+        files_non_obj["memories.jsonl"] = "[1, 2, 3]\n"
         with self.assertRaises(pb.BackupError) as ctx:
-            pb.verify_export_zip(non_obj)
-        self.assertIn("must be a JSON object", str(ctx.exception))
+            pb.verify_export_zip(self._write_archive("non-obj-jsonl.zip", files_non_obj))
+        self.assertIn("expected a JSON object", str(ctx.exception))
 
     def test_keep_rotation_is_account_scoped_and_preserves_other_or_unidentifiable_backups(self) -> None:
         out_dir = self.tmp / "shared-accounts"
