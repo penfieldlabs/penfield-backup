@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.0 — 2026-12-23
+
+### Changed
+
+- **Official `/api/v2/exports` backend:** Replaced the v1 endpoint-by-endpoint crawler and checkpoint system with Penfield's official asynchronous `/api/v2/exports` job workflow (`POST /api/v2/exports` → poll `GET /api/v2/exports/{id}` → download `GET /api/v2/exports/{id}/download`).
+- **Official ZIP bundle output:** Produces a verified Penfield export `.zip` (with `manifest.json`) directly restorable with `penfield-import`. Default output directory is `./penfield-backups` with timestamped `penfield-backup-YYYYMMDD-HHMMSS.zip` filenames (or an exact `.zip` path via `-o`).
+- **Zero external dependencies preserved:** Remains a single-file Python 3.8+ standard library script.
+
+### Added
+
+- **Headless API key authentication** for cron and CI via `--api-key-file` (POSIX `O_NOFOLLOW` + `fstat()` enforcement requiring matching UID and private permissions (0600 or 0400, no group/other access)) and `PENFIELD_API_KEY` environment variable, exchanging via `POST /api/v2/auth/token`.
+- **Cron & rotation ergonomics:** `--keep N` (prunes older `penfield-backup-*.zip` files only after the new archive passes verification), `-q` / `--quiet` (silent stdout on success), `--timeout`, `--api-base`, and `--auth-base`.
+- **Atomic, verified downloads:** Streams to an exclusive `0600` `.part` file, verifies `Content-Length` and ZIP CRC integrity (`testzip()` + `manifest.json`), atomically promotes via `os.replace()`, strips auth headers on cross-host redirects, refuses non-HTTPS redirects, and redacts secrets from error output.
+- **Zero-dependency `unittest` suite** covering auth, redirect safety, truncation/corruption cleanup, rotation, quiet mode, and secret redaction.
+
 ## 1.0.1 — 2026-05-20
 
 ### Fixed
