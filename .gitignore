@@ -10,6 +10,7 @@ venv/
 
 # Backup output (don't commit user data)
 penfield-backup/
+penfield-backups/
 test-backup/
 
 # IDE

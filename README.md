@@ -1,76 +1,148 @@
 # Penfield Backup
 
-Download all your [Penfield](https://penfield.app) data in one command. No installs. No dependencies. Just Python 3.
+For most people, the easiest one-off backup is the web portal: open [portal.penfield.app](https://portal.penfield.app) and click **Export**.
 
-```
-python3 penfield_backup.py
-```
+If you want scheduled `cron` or `systemd` backups, headless automation, or simply prefer a CLI — `penfield-backup` is a single-file, zero-dependency Python 3 script backed by Penfield's official `/api/v2/exports` endpoint.
 
-## What it does
-
-Downloads your complete Penfield data to a local folder:
-
-```
-penfield-backup/
-  memories.json              All your memories (internal scoring fields stripped)
-  artifacts/                 Your artifacts, directory structure preserved
-  documents/                 Your uploaded documents (original files)
-  documents/documents.json   Metadata index (id, filename, content_type, size)
-  manifest.json              Export metadata and stats
-```
+The downloaded `.zip` is the official Penfield export bundle (containing `manifest.json` and JSONL/media files) and is directly restorable with [`penfield-import`](https://github.com/penfieldlabs/penfield-import).
 
 ## Requirements
 
-- Python 3.8+
+- Python 3.8+ (standard library only — no `pip install`, no virtual environment)
 - A Penfield account
 
-That's it. No `pip install`, no virtual environment, no build step. The script uses only Python's standard library.
-
-## Usage
+## Quick Start
 
 ```bash
-# Default: saves to ./penfield-backup/
+# Interactive sign-in (OAuth 2.0 Device Code, read-only) and download into ./penfield-backups/
 python3 penfield_backup.py
 
-# Custom output folder
-python3 penfield_backup.py -o ~/Desktop/my-penfield-data
+# Write to a specific directory and keep only the newest 14 backups
+python3 penfield_backup.py -o ~/backups/penfield --keep 14
 
-# Resume an interrupted backup
-python3 penfield_backup.py --resume
+# Write atomically to a single exact .zip path
+python3 penfield_backup.py -o ~/backups/latest-penfield.zip
 
-# Remove saved credentials
+# Silent on success (ideal for cron), errors still go to stderr
+python3 penfield_backup.py -o ~/backups/penfield --keep 30 --quiet
+
+# Remove cached local OAuth credentials
 python3 penfield_backup.py --logout
 ```
 
-On first run, a browser window opens so you can authorize read-only access. After that, credentials are cached and subsequent runs are instant.
+## Authentication
 
-If a backup is interrupted (network drop, Ctrl-C, laptop closed), run again with `--resume` and it picks up where it left off.
+`penfield-backup` supports two authentication methods, resolved in this order:
 
-## How authorization works
+1. **`--api-key-file <path>`** (recommended for cron/servers): reads a Penfield API key from a private file owned by the current user with private permissions (`0600` or `0400`, no group/other access; symlinks and group/world-accessible files are refused).
+2. **`PENFIELD_API_KEY`** environment variable (convenient for CI/containers).
+3. **OAuth 2.0 Device Code flow** (default for interactive use): requests read-only (`read offline_access`) access, opens `portal.penfield.app/device`, and caches tokens at `~/.config/penfield-backup/auth.json` (`0600`) with automatic token refresh.
 
-Penfield Backup uses the OAuth 2.0 Device Code flow and asks for **read-only** access. It only ever reads your data.
+> Note: There is intentionally no `--api-key` CLI argument so secrets never appear in shell history or `ps` output.
 
-1. The tool registers itself as an OAuth client with Penfield
-2. You authorize in your browser at `portal.penfield.app/device`
-3. Tokens are cached locally at `~/.config/penfield-backup/auth.json` (permissions `0600`)
-4. On subsequent runs, the cached token is reused or refreshed automatically
+To prepare an API key file for headless backups:
 
-To remove the saved credentials from this computer: `python3 penfield_backup.py --logout`. This deletes the local file only. It does not end the authorization at Penfield, which expires on its own within 30 days if it is not used.
+```bash
+mkdir -p -m 700 ~/.config/penfield-backup
+install -m 600 /dev/null ~/.config/penfield-backup/api-key
+printf '%s\n' 'YOUR_PENFIELD_API_KEY' > ~/.config/penfield-backup/api-key
+```
 
-## Environment variables
+## Automated Backups
 
-| Variable   | Effect |
-|------------|--------|
-| `NO_COLOR` | Set to any value to disable colored output (see [no-color.org](https://no-color.org)) |
+### Crontab (daily at 03:15 UTC, keeping 30 days)
 
-## Platform support
+```cron
+15 3 * * * /usr/bin/python3 /path/to/penfield_backup.py --api-key-file $HOME/.config/penfield-backup/api-key -o $HOME/backups/penfield --keep 30 --quiet
+```
 
-| Platform | Status |
+### systemd user timer
+
+`~/.config/systemd/user/penfield-backup.service`:
+
+```ini
+[Unit]
+Description=Penfield automated backup
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /path/to/penfield_backup.py --api-key-file %h/.config/penfield-backup/api-key -o %h/backups/penfield --keep 30 --quiet
+```
+
+`~/.config/systemd/user/penfield-backup.timer`:
+
+```ini
+[Unit]
+Description=Daily Penfield backup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable and test:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now penfield-backup.timer
+systemctl --user start penfield-backup.service
+```
+
+## CLI Options
+
+| Flag | Description |
+|------|-------------|
+| `-o, --output PATH` | Output directory (default `./penfield-backups`, writes `penfield-backup-YYYYMMDD-HHMMSS.zip`) or exact `.zip` path |
+| `--keep N` | Retain only the newest `N` `penfield-backup-*.zip` files in the output directory (prunes only after the new ZIP passes verification) |
+| `-q, --quiet` | Suppress normal stdout on success; actionable errors still print to stderr with non-zero exit |
+| `--timeout SECONDS` | Max seconds to wait for export job generation (default `600`) |
+| `--api-key-file PATH` | Path to a `chmod 600` file containing a Penfield API key |
+| `--api-base URL` | Override API base URL (default `https://api.penfield.app`) |
+| `--auth-base URL` | Override OAuth base URL (default `https://auth.penfield.app`) |
+| `--logout` | Remove cached local OAuth credentials and exit |
+| `--version` | Show version and exit |
+
+### Environment variables
+
+| Variable | Effect |
 |----------|--------|
-| macOS    | Python 3 pre-installed via Xcode CLT |
-| Linux    | Python 3 pre-installed on most distros |
-| Windows  | Requires [Python 3](https://python.org/downloads) install |
+| `PENFIELD_API_KEY` | Penfield API key for headless backups (used if `--api-key-file` is not passed) |
+| `NO_COLOR` | Disable colored output (see [no-color.org](https://no-color.org)) |
+
+## Calling `/api/v2/exports` Directly
+
+If you are building your own backup integration, you can call the official export API directly:
+
+```bash
+# 1. Exchange your Penfield API key for a Bearer token (or use an OAuth access token directly)
+TOKEN=$(curl -fsS -X POST https://api.penfield.app/api/v2/auth/token \
+  -H "Authorization: Bearer $PENFIELD_API_KEY" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['access_token'])")
+
+# 2. Start an export job (returns HTTP 202 with data.id)
+JOB_ID=$(curl -fsS -X POST https://api.penfield.app/api/v2/exports \
+  -H "Authorization: Bearer $TOKEN" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['id'])")
+
+# 3. Poll until data.status == "ready"
+curl -fsS "https://api.penfield.app/api/v2/exports/$JOB_ID" \
+  -H "Authorization: Bearer $TOKEN"
+
+# 4. Download the verified official Penfield export ZIP
+curl -fsSL "https://api.penfield.app/api/v2/exports/$JOB_ID/download" \
+  -H "Authorization: Bearer $TOKEN" -o penfield-export.zip
+```
+
+## Security & Integrity
+
+- Streams downloads into an exclusive `0600` `.part` file in the destination directory, verifies `Content-Length`, checks ZIP CRC integrity (`testzip() is None`) and `manifest.json`, and atomically promotes via `os.replace()`.
+- Cleans up `.part` files on errors or `Ctrl-C` and never prunes older backups unless the new backup passes verification.
+- Strips `Authorization` / API key headers on cross-host redirects and rejects non-HTTPS download redirects.
+- Redacts tokens, API keys, and signed URL query parameters from error output.
 
 ## License
 
-AGPL
+AGPL-3.0
