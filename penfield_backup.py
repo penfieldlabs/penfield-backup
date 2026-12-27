@@ -50,7 +50,7 @@ except ImportError:  # pragma: no cover - POSIX
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 DEFAULT_API_BASE = "https://api.penfield.app"
 DEFAULT_AUTH_BASE = "https://auth.penfield.app"
 SCOPES = "read offline_access"
@@ -767,11 +767,14 @@ def try_refresh(
     """Attempt to refresh an OAuth access token. Returns (access_token, refresh_token) or None."""
     register_secret(refresh_token)
     req_timeout = float(HTTP_TIMEOUT)
+    capped_by_deadline = False
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutExceededError("Operation timed out before token refresh.")
-        req_timeout = min(req_timeout, remaining)
+        if remaining <= req_timeout:
+            req_timeout = remaining
+            capped_by_deadline = True
     try:
         status, tok, _ = http_json(
             f"{auth_base}/oauth/token",
@@ -785,7 +788,14 @@ def try_refresh(
             timeout=req_timeout,
         )
     except NetworkError as exc:
-        if deadline is not None and time.monotonic() >= deadline:
+        cause = exc.__cause__
+        is_socket_timeout = isinstance(cause, (TimeoutError, socket.timeout)) or (
+            isinstance(cause, urllib.error.URLError)
+            and isinstance(cause.reason, (TimeoutError, socket.timeout))
+        )
+        if deadline is not None and (
+            time.monotonic() >= deadline or (capped_by_deadline and is_socket_timeout)
+        ):
             raise TimeoutExceededError("Operation timed out during token refresh.") from exc
         return None
 

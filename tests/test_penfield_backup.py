@@ -1,4 +1,4 @@
-"""Zero-dependency stdlib unittest suite for penfield_backup.py v2.0.0."""
+"""Zero-dependency stdlib unittest suite for penfield_backup.py."""
 
 from __future__ import annotations
 
@@ -346,32 +346,40 @@ class TestApiKeyAndAuth(BaseBackupTestCase):
         key_file = self.tmp / "api-key"
         key_file.write_text(fake_key + "\n", encoding="utf-8")
 
-        # Open permissions refused
-        os.chmod(key_file, 0o644)
-        with self.assertRaises(pb.BackupError) as ctx:
-            pb.read_api_key_file(key_file)
-        self.assertIn("chmod 600", str(ctx.exception))
+        if os.name == "posix":
+            # Open permissions refused
+            os.chmod(key_file, 0o644)
+            with self.assertRaises(pb.BackupError) as ctx:
+                pb.read_api_key_file(key_file)
+            self.assertIn("chmod 600", str(ctx.exception))
 
-        # Group-readable refused
-        os.chmod(key_file, 0o640)
-        with self.assertRaises(pb.BackupError):
-            pb.read_api_key_file(key_file)
+            # Group-readable refused
+            os.chmod(key_file, 0o640)
+            with self.assertRaises(pb.BackupError):
+                pb.read_api_key_file(key_file)
 
-        # 0600 accepted
-        os.chmod(key_file, 0o600)
-        self.assertEqual(pb.read_api_key_file(key_file), fake_key)
+            # 0600 accepted
+            os.chmod(key_file, 0o600)
+            self.assertEqual(pb.read_api_key_file(key_file), fake_key)
 
-        # 0400 also accepted
-        os.chmod(key_file, 0o400)
-        self.assertEqual(pb.read_api_key_file(key_file), fake_key)
-        os.chmod(key_file, 0o600)
+            # 0400 also accepted
+            os.chmod(key_file, 0o400)
+            self.assertEqual(pb.read_api_key_file(key_file), fake_key)
+            os.chmod(key_file, 0o600)
+        else:
+            self.assertEqual(pb.read_api_key_file(key_file), fake_key)
 
-        # Symlink refused via O_NOFOLLOW
+        # Symlink refused via O_NOFOLLOW (POSIX) or is_symlink() (Windows)
         link_path = self.tmp / "key-link"
-        link_path.symlink_to(key_file)
-        with self.assertRaises(pb.BackupError) as ctx:
-            pb.read_api_key_file(link_path)
-        self.assertIn("symlink", str(ctx.exception).lower())
+        try:
+            link_path.symlink_to(key_file)
+        except OSError:
+            if os.name == "posix":
+                raise
+        else:
+            with self.assertRaises(pb.BackupError) as ctx:
+                pb.read_api_key_file(link_path)
+            self.assertIn("symlink", str(ctx.exception).lower())
 
         # Directory refused
         subdir = self.tmp / "key-dir"
@@ -380,37 +388,38 @@ class TestApiKeyAndAuth(BaseBackupTestCase):
         with self.assertRaises(pb.BackupError):
             pb.read_api_key_file(subdir)
 
-        # FIFO refused immediately without blocking (O_NONBLOCK + S_ISREG)
-        fifo = self.tmp / "key-fifo"
-        os.mkfifo(fifo, 0o600)
-        with self.assertRaises(pb.BackupError) as ctx:
-            pb.read_api_key_file(fifo)
-        self.assertIn("non-regular", str(ctx.exception).lower())
-
-        # Wrong UID refused
-        real_fstat = os.fstat
-
-        def fake_fstat(fd: int):
-            st = real_fstat(fd)
-            return os.stat_result(
-                (
-                    st.st_mode,
-                    st.st_ino,
-                    st.st_dev,
-                    st.st_nlink,
-                    st.st_uid + 1,
-                    st.st_gid,
-                    st.st_size,
-                    st.st_atime,
-                    st.st_mtime,
-                    st.st_ctime,
-                )
-            )
-
-        with mock.patch("os.fstat", side_effect=fake_fstat):
+        if os.name == "posix":
+            # FIFO refused immediately without blocking (O_NONBLOCK + S_ISREG)
+            fifo = self.tmp / "key-fifo"
+            os.mkfifo(fifo, 0o600)
             with self.assertRaises(pb.BackupError) as ctx:
-                pb.read_api_key_file(key_file)
-            self.assertIn("owned by the current user", str(ctx.exception))
+                pb.read_api_key_file(fifo)
+            self.assertIn("non-regular", str(ctx.exception).lower())
+
+            # Wrong UID refused
+            real_fstat = os.fstat
+
+            def fake_fstat(fd: int):
+                st = real_fstat(fd)
+                return os.stat_result(
+                    (
+                        st.st_mode,
+                        st.st_ino,
+                        st.st_dev,
+                        st.st_nlink,
+                        st.st_uid + 1,
+                        st.st_gid,
+                        st.st_size,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
+                )
+
+            with mock.patch("os.fstat", side_effect=fake_fstat):
+                with self.assertRaises(pb.BackupError) as ctx:
+                    pb.read_api_key_file(key_file)
+                self.assertIn("owned by the current user", str(ctx.exception))
 
         # Empty / multiline key refused
         bad_key = self.tmp / "bad-key"
@@ -554,7 +563,8 @@ class TestApiKeyAndAuth(BaseBackupTestCase):
             self.assertNotIn("dev_" + "secret_code_999", buf.getvalue())
             auth_file = pb._auth_path()
             self.assertTrue(auth_file.exists())
-            self.assertEqual(stat.S_IMODE(auth_file.stat().st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(auth_file.stat().st_mode), 0o600)
 
             # Refresh updates cached tokens
             self.assertTrue(sess.refresh_credentials())
@@ -654,7 +664,8 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
                         )
                     self.assertEqual(rc, 0)
                     self.assertTrue(out_zip.is_file())
-                    self.assertEqual(stat.S_IMODE(out_zip.stat().st_mode), 0o600)
+                    if os.name == "posix":
+                        self.assertEqual(stat.S_IMODE(out_zip.stat().st_mode), 0o600)
                     self.assertEqual(list(out_zip.parent.glob("*.part")), [])
                     with zipfile.ZipFile(out_zip, "r") as zf:
                         self.assertIsNone(zf.testzip())
@@ -925,6 +936,7 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -964,6 +976,7 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
             )
             self.assertEqual(proc.returncode, 1)
@@ -1135,10 +1148,15 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
         real_target = self.tmp / "real.zip"
         real_target.write_bytes(b"original")
         link_dest = self.tmp / "link.zip"
-        link_dest.symlink_to(real_target)
-        with self.assertRaises(pb.BackupError) as ctx:
-            pb.resolve_output_target(str(link_dest), keep=None)
-        self.assertIn("symlink", str(ctx.exception).lower())
+        try:
+            link_dest.symlink_to(real_target)
+        except OSError:
+            if os.name == "posix":
+                raise
+        else:
+            with self.assertRaises(pb.BackupError) as ctx:
+                pb.resolve_output_target(str(link_dest), keep=None)
+            self.assertIn("symlink", str(ctx.exception).lower())
 
     def test_cross_origin_download_url_omits_auth_header(self) -> None:
         url, send_auth = pb._resolve_download_url(
@@ -1159,6 +1177,7 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
             [sys.executable, str(REPO_ROOT / "penfield_backup.py"), "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         self.assertEqual(proc.returncode, 0)
@@ -1263,7 +1282,14 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
                 "--quiet",
             ]
             procs = [
-                subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                )
                 for _ in range(3)
             ]
             for p in procs:
@@ -1805,6 +1831,56 @@ class TestExportWorkflowAndSecurity(BaseBackupTestCase):
             elapsed = time.monotonic() - start
             self.assertIn("timed out", str(ctx.exception))
             self.assertLess(elapsed, 0.5)
+
+    def test_try_refresh_raises_timeout_when_deadline_capped_socket_times_out_early(self) -> None:
+        # 1. Direct TimeoutError while capped by deadline raises TimeoutExceededError even before monotonic >= deadline
+        def raise_direct_timeout(*_args: Any, **_kwargs: Any) -> Any:
+            try:
+                raise TimeoutError("timed out")
+            except TimeoutError as cause:
+                raise pb.NetworkError("Connection failed: timed out") from cause
+
+        with mock.patch.object(pb.time, "monotonic", side_effect=[100.0, 100.14]):
+            with mock.patch.object(pb, "http_json", side_effect=raise_direct_timeout):
+                with self.assertRaises(pb.TimeoutExceededError):
+                    pb.try_refresh("https://auth.penfield.app", "cid-1", "rt-1", deadline=100.15)
+
+        # 2. URLError wrapping socket.timeout while capped by deadline also raises TimeoutExceededError
+        def raise_urlerror_timeout(*_args: Any, **_kwargs: Any) -> Any:
+            try:
+                raise urllib.error.URLError(socket.timeout("timed out"))
+            except urllib.error.URLError as cause:
+                raise pb.NetworkError("Network error: timed out") from cause
+
+        with mock.patch.object(pb.time, "monotonic", side_effect=[100.0, 100.14]):
+            with mock.patch.object(pb, "http_json", side_effect=raise_urlerror_timeout):
+                with self.assertRaises(pb.TimeoutExceededError):
+                    pb.try_refresh("https://auth.penfield.app", "cid-1", "rt-1", deadline=100.15)
+
+        # 3. Non-timeout NetworkError before deadline still returns None
+        def raise_refused(*_args: Any, **_kwargs: Any) -> Any:
+            try:
+                raise ConnectionRefusedError("refused")
+            except ConnectionRefusedError as cause:
+                raise pb.NetworkError("Connection failed: refused") from cause
+
+        with mock.patch.object(pb.time, "monotonic", side_effect=[100.0, 100.05]):
+            with mock.patch.object(pb, "http_json", side_effect=raise_refused):
+                self.assertIsNone(
+                    pb.try_refresh("https://auth.penfield.app", "cid-1", "rt-1", deadline=100.15)
+                )
+
+        # 4. TimeoutError when NOT capped by deadline (remaining > HTTP_TIMEOUT) still returns None
+        with mock.patch.object(pb.time, "monotonic", side_effect=[100.0, 130.0]):
+            with mock.patch.object(pb, "http_json", side_effect=raise_direct_timeout):
+                self.assertIsNone(
+                    pb.try_refresh(
+                        "https://auth.penfield.app",
+                        "cid-1",
+                        "rt-1",
+                        deadline=100.0 + pb.HTTP_TIMEOUT + 60.0,
+                    )
+                )
 
     def test_five_same_second_publications_with_keep_two_retain_4_and_5(self) -> None:
         pub_num = [0]

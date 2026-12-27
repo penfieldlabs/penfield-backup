@@ -1,0 +1,181 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+
+# Each job states what it needs; only the upload gets the PyPI id-token.
+permissions: {}
+
+jobs:
+  # Verify release tag, CI pass on main for this commit, and clean-venv
+  # installs of the built wheel and sdist before uploading.
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches released commit, pyproject.toml, and penfield_backup.VERSION
+        run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse HEAD)"
+          if [ "$COMMIT" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag '$TAG' checks out $COMMIT, but the release is for $GITHUB_SHA"
+            exit 1
+          fi
+          VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::Tag '$TAG' does not match pyproject.toml version '$VERSION' (expected 'v$VERSION')"
+            exit 1
+          fi
+          MODULE_VERSION="$(python -c 'import penfield_backup as pb; print(pb.VERSION)')"
+          if [ "$MODULE_VERSION" != "$VERSION" ]; then
+            echo "::error::penfield_backup.VERSION ('$MODULE_VERSION') does not match pyproject.toml version ('$VERSION')"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Tag '$TAG' is commit $COMMIT, package version $VERSION."
+
+      - name: Verify CI passed on main for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 1500 ))
+          workflow_file="ci.yml"
+          ref_label="main"
+          run=""
+          while :; do
+            runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file/runs?head_sha=$GITHUB_SHA&event=push&per_page=100")"
+            run="$(jq -c --arg sha "$GITHUB_SHA" --arg ref "$ref_label" --arg path ".github/workflows/$workflow_file" '
+              [.workflow_runs[]
+               | select(.head_sha == $sha and .head_branch == $ref and .path == $path)]
+              | max_by(.run_number) // empty' <<<"$runs")"
+            if [ -n "$run" ] && [ "$(jq -r .status <<<"$run")" = "completed" ]; then
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::No completed $workflow_file run for '$ref_label' at $GITHUB_SHA; re-run this workflow once CI has finished"
+              exit 1
+            fi
+            echo "Waiting for $workflow_file on '$ref_label' (${run:+run status $(jq -r .status <<<"$run")}${run:+, }checked $(date -u +%H:%M:%S))"
+            sleep 30
+          done
+          run_id="$(jq -r .id <<<"$run")"
+          conclusion="$(jq -r .conclusion <<<"$run")"
+          if [ "$conclusion" != "success" ]; then
+            echo "::error::$workflow_file run $run_id for '$ref_label' concluded '$conclusion', not success"
+            exit 1
+          fi
+          jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?filter=latest&per_page=100")"
+          bad="$(jq -r '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "\(.name): \(.conclusion)"] | join(", ")' <<<"$jobs")"
+          if [ -n "$bad" ]; then
+            echo "::error::$workflow_file run $run_id for '$ref_label' has jobs that did not succeed: $bad"
+            exit 1
+          fi
+          required_jobs=(
+            "package-check"
+            "test (ubuntu-latest, 3.10)"
+            "test (ubuntu-latest, 3.11)"
+            "test (ubuntu-latest, 3.12)"
+            "test (ubuntu-latest, 3.13)"
+            "test (windows-latest, 3.10)"
+            "test (windows-latest, 3.11)"
+            "test (windows-latest, 3.12)"
+            "test (windows-latest, 3.13)"
+            "test-macos"
+          )
+          for required in "${required_jobs[@]}"; do
+            if [ "$(jq --arg n "$required" '[.jobs[] | select(.name == $n and .conclusion == "success")] | length' <<<"$jobs")" != "1" ]; then
+              echo "::error::$workflow_file run $run_id for '$ref_label' has no single passing '$required' job"
+              exit 1
+            fi
+          done
+          echo "$workflow_file run $run_id passed on '$ref_label' at $GITHUB_SHA."
+
+      - name: Build sdist and wheel once and validate metadata
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install build twine
+          python -m build
+          twine check --strict dist/*
+
+      - name: Verify built wheel installs in a clean venv and reports version
+        run: |
+          set -euo pipefail
+          WHEEL="dist/penfield_backup-$VERSION-py3-none-any.whl"
+          if [ ! -f "$WHEEL" ] || [ ! -f "dist/penfield_backup-$VERSION.tar.gz" ] || [ "$(ls dist | wc -l)" != "2" ]; then
+            echo "::error::dist/ holds $(ls dist | tr '\n' ' '), not just the wheel and sdist of $VERSION"
+            exit 1
+          fi
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install --quiet "$PWD/$WHEEL"
+          # Outside the checkout, so only the installed wheel can be imported.
+          cd "$RUNNER_TEMP"
+          REPORTED="$("$RUNNER_TEMP/wheel-venv/bin/penfield-backup" --version)"
+          if [ "$REPORTED" != "penfield-backup $VERSION" ]; then
+            echo "::error::The installed wheel reports '$REPORTED', not 'penfield-backup $VERSION'"
+            exit 1
+          fi
+          METADATA="$("$RUNNER_TEMP/wheel-venv/bin/python" -c 'import importlib.metadata as m; print(m.version("penfield-backup"))')"
+          if [ "$METADATA" != "$VERSION" ]; then
+            echo "::error::The installed wheel metadata says '$METADATA', not '$VERSION'"
+            exit 1
+          fi
+          echo "The installed wheel reports $REPORTED."
+
+      - name: Verify built sdist installs in a clean venv and reports version
+        run: |
+          set -euo pipefail
+          SDIST="dist/penfield_backup-$VERSION.tar.gz"
+          python -m venv "$RUNNER_TEMP/sdist-venv"
+          # Builds from the sdist itself: the file the upload publishes.
+          "$RUNNER_TEMP/sdist-venv/bin/python" -m pip install --quiet "$PWD/$SDIST"
+          # Outside the checkout, so only the installed sdist can be imported.
+          cd "$RUNNER_TEMP"
+          REPORTED="$("$RUNNER_TEMP/sdist-venv/bin/penfield-backup" --version)"
+          if [ "$REPORTED" != "penfield-backup $VERSION" ]; then
+            echo "::error::The installed sdist reports '$REPORTED', not 'penfield-backup $VERSION'"
+            exit 1
+          fi
+          METADATA="$("$RUNNER_TEMP/sdist-venv/bin/python" -c 'import importlib.metadata as m; print(m.version("penfield-backup"))')"
+          if [ "$METADATA" != "$VERSION" ]; then
+            echo "::error::The installed sdist metadata says '$METADATA', not '$VERSION'"
+            exit 1
+          fi
+          echo "The installed sdist reports $REPORTED."
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Uploads the files verify installed, without a checkout or a rebuild.
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3

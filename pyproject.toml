@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "penfield-backup"
+version = "2.0.1"
+description = "Download verified Penfield export archives from the command line"
+readme = "README.md"
+requires-python = ">=3.8"
+license = "AGPL-3.0-or-later"
+authors = [{ name = "Penfield" }]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://www.penfield.app"
+Repository = "https://github.com/penfieldlabs/penfield-backup"
+Issues = "https://github.com/penfieldlabs/penfield-backup/issues"
+
+[project.scripts]
+penfield-backup = "penfield_backup:_cli_entry"
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools]
+py-modules = ["penfield_backup"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

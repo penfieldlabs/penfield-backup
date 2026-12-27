@@ -2,33 +2,65 @@
 
 For most people, the easiest one-off backup is the web portal: open [portal.penfield.app](https://portal.penfield.app) and click **Export**.
 
-If you want scheduled `cron` or `systemd` backups, headless automation, or simply prefer a CLI — `penfield-backup` is a single-file, zero-dependency Python 3 script backed by Penfield's official `/api/v2/exports` endpoint.
+If you want scheduled `cron` or `systemd` backups, headless automation, or simply prefer a CLI — `penfield-backup` is a zero-dependency Python 3 CLI backed by Penfield's official `/api/v2/exports` endpoint. Install it via Homebrew, `pipx`, or `pip`, or run `penfield_backup.py` directly as a standalone single-file script.
 
 The downloaded `.zip` is the official Penfield export bundle (containing `manifest.json` and JSONL/media files) and is directly restorable with [`penfield-import`](https://github.com/penfieldlabs/penfield-import).
 
 ## Requirements
 
-- Python 3.8+ (standard library only — no `pip install`, no virtual environment)
+- Python 3.8+ (standard library only — zero third-party runtime dependencies)
 - A Penfield account
+
+## Installation
+
+### Homebrew (macOS / Linux)
+
+```bash
+brew install penfieldlabs/tap/penfield-backup
+```
+
+### `pipx` (isolated CLI install)
+
+```bash
+pipx install penfield-backup
+```
+
+### `pip` (in a virtual environment)
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install penfield-backup
+```
+
+### Standalone script (no install required)
+
+Download [`penfield_backup.py`](penfield_backup.py) and run it directly with Python 3.8+:
+
+```bash
+python3 penfield_backup.py --version
+```
 
 ## Quick Start
 
 ```bash
 # Interactive sign-in (OAuth 2.0 Device Code, read-only) and download into ./penfield-backups/
-python3 penfield_backup.py
+penfield-backup
 
 # Write to a specific directory and keep only the newest 14 backups
-python3 penfield_backup.py -o ~/backups/penfield --keep 14
+penfield-backup -o ~/backups/penfield --keep 14
 
 # Write atomically to a single exact .zip path
-python3 penfield_backup.py -o ~/backups/latest-penfield.zip
+penfield-backup -o ~/backups/latest-penfield.zip
 
 # Silent on success (ideal for cron), errors still go to stderr
-python3 penfield_backup.py -o ~/backups/penfield --keep 30 --quiet
+penfield-backup -o ~/backups/penfield --keep 30 --quiet
 
 # Remove cached local OAuth credentials
-python3 penfield_backup.py --logout
+penfield-backup --logout
 ```
+
+> Using the standalone script without installing? Replace `penfield-backup` with `python3 penfield_backup.py` in any command above.
 
 ## Authentication
 
@@ -52,13 +84,19 @@ printf '%s\n' 'YOUR_PENFIELD_API_KEY' > ~/.config/penfield-backup/api-key
 
 ### Crontab (daily at 03:15 UTC, keeping 30 days)
 
+Use the full path to the installed `penfield-backup` binary (find it with `command -v penfield-backup`), or invoke `python3 /path/to/penfield_backup.py` for the standalone script:
+
 ```cron
+# Installed via Homebrew, pipx, or venv (replace path with output of `command -v penfield-backup`)
+15 3 * * * /usr/local/bin/penfield-backup --api-key-file $HOME/.config/penfield-backup/api-key -o $HOME/backups/penfield --keep 30 --quiet
+
+# Or using the standalone script directly
 15 3 * * * /usr/bin/python3 /path/to/penfield_backup.py --api-key-file $HOME/.config/penfield-backup/api-key -o $HOME/backups/penfield --keep 30 --quiet
 ```
 
 ### systemd user timer
 
-`~/.config/systemd/user/penfield-backup.service`:
+`~/.config/systemd/user/penfield-backup.service` (replace `ExecStart` with your installed `penfield-backup` path or `/usr/bin/python3 /path/to/penfield_backup.py`):
 
 ```ini
 [Unit]
@@ -68,7 +106,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /path/to/penfield_backup.py --api-key-file %h/.config/penfield-backup/api-key -o %h/backups/penfield --keep 30 --quiet
+ExecStart=%h/.local/bin/penfield-backup --api-key-file %h/.config/penfield-backup/api-key -o %h/backups/penfield --keep 30 --quiet
 ```
 
 `~/.config/systemd/user/penfield-backup.timer`:
