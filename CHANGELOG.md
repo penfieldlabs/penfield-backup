@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.1 — 2026-12-27
+
+### Added
+
+- **PyPI & Homebrew packaging:** Added `pyproject.toml` exposing the `penfield-backup` console entry point (`penfield_backup:_cli_entry`) while keeping zero third-party runtime dependencies and full standalone `python3 penfield_backup.py` compatibility.
+- **Cross-OS CI & OIDC PyPI publishing:** Added GitHub Actions workflows verifying wheel/sdist builds, clean-venv installs, and test suites across Ubuntu, Windows, and macOS (Python 3.10–3.13), plus automated Trusted Publishing to PyPI on GitHub Releases.
+- **Installation docs:** Documented Homebrew (`brew install penfieldlabs/tap/penfield-backup`), `pipx`, `pip`, and standalone script installation and automation examples in `README.md`.
+
+### Fixed
+
+- **OAuth refresh deadline timeout on Windows:** Treat a socket timeout on a deadline-capped OAuth token refresh as `TimeoutExceededError` even when coarse OS timer granularity causes the socket timeout to fire slightly before `time.monotonic()` crosses the deadline.
+
 ## 2.0.0 — 2026-12-23
 
 ### Changed

@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions: {}
+
+jobs:
+  package-check:
+    name: package-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify pyproject.toml version matches penfield_backup.VERSION
+        run: |
+          set -euo pipefail
+          PYPROJECT_VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          MODULE_VERSION="$(python -c 'import penfield_backup as pb; print(pb.VERSION)')"
+          if [ "$PYPROJECT_VERSION" != "$MODULE_VERSION" ]; then
+            echo "::error::pyproject.toml version '$PYPROJECT_VERSION' != penfield_backup.VERSION '$MODULE_VERSION'"
+            exit 1
+          fi
+          echo "Version match verified: $PYPROJECT_VERSION"
+
+      - name: Build wheel and sdist and validate metadata
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install build twine
+          python -m build
+          twine check --strict dist/*
+
+      - name: Verify wheel and sdist install in clean venvs
+        run: |
+          set -euo pipefail
+          VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          WHEEL="dist/penfield_backup-${VERSION}-py3-none-any.whl"
+          SDIST="dist/penfield_backup-${VERSION}.tar.gz"
+          if [ ! -f "$WHEEL" ] || [ ! -f "$SDIST" ] || [ "$(ls dist | wc -l)" != "2" ]; then
+            echo "::error::dist/ holds $(ls dist | tr '\n' ' '), not just the wheel and sdist of $VERSION"
+            exit 1
+          fi
+
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install --quiet "$PWD/$WHEEL"
+          (
+            cd "$RUNNER_TEMP"
+            REPORTED="$("$RUNNER_TEMP/wheel-venv/bin/penfield-backup" --version)"
+            if [ "$REPORTED" != "penfield-backup $VERSION" ]; then
+              echo "::error::The installed wheel reports '$REPORTED', not 'penfield-backup $VERSION'"
+              exit 1
+            fi
+            METADATA="$("$RUNNER_TEMP/wheel-venv/bin/python" -c 'import importlib.metadata as m; print(m.version("penfield-backup"))')"
+            if [ "$METADATA" != "$VERSION" ]; then
+              echo "::error::The installed wheel metadata says '$METADATA', not '$VERSION'"
+              exit 1
+            fi
+          )
+
+          python -m venv "$RUNNER_TEMP/sdist-venv"
+          "$RUNNER_TEMP/sdist-venv/bin/python" -m pip install --quiet "$PWD/$SDIST"
+          (
+            cd "$RUNNER_TEMP"
+            REPORTED="$("$RUNNER_TEMP/sdist-venv/bin/penfield-backup" --version)"
+            if [ "$REPORTED" != "penfield-backup $VERSION" ]; then
+              echo "::error::The installed sdist reports '$REPORTED', not 'penfield-backup $VERSION'"
+              exit 1
+            fi
+            METADATA="$("$RUNNER_TEMP/sdist-venv/bin/python" -c 'import importlib.metadata as m; print(m.version("penfield-backup"))')"
+            if [ "$METADATA" != "$VERSION" ]; then
+              echo "::error::The installed sdist metadata says '$METADATA', not '$VERSION'"
+              exit 1
+            fi
+          )
+          echo "Verified wheel and sdist report penfield-backup $VERSION."
+
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Verify CLI version
+        run: |
+          python -c "import shutil, subprocess, penfield_backup as pb; exe = shutil.which('penfield-backup'); assert exe, 'penfield-backup not on PATH'; out = subprocess.check_output([exe, '--version'], text=True, encoding='utf-8').strip(); expected = f'penfield-backup {pb.VERSION}'; assert out == expected, f'{out!r} != {expected!r}'; print(out)"
+
+      - name: Run unittest
+        run: python -m unittest discover -s tests -v
+
+      - name: Run pytest
+        run: pytest -rs -q
+
+  test-macos:
+    name: test-macos
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.10"
+
+      - name: Test on Python 3.10
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/venv-3.10"
+          "$RUNNER_TEMP/venv-3.10/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/venv-3.10/bin/python" -m pip install -e ".[dev]"
+          "$RUNNER_TEMP/venv-3.10/bin/penfield-backup" --version
+          "$RUNNER_TEMP/venv-3.10/bin/python" -m unittest discover -s tests -v
+          "$RUNNER_TEMP/venv-3.10/bin/pytest" -rs -q
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Test on Python 3.11
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/venv-3.11"
+          "$RUNNER_TEMP/venv-3.11/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/venv-3.11/bin/python" -m pip install -e ".[dev]"
+          "$RUNNER_TEMP/venv-3.11/bin/penfield-backup" --version
+          "$RUNNER_TEMP/venv-3.11/bin/python" -m unittest discover -s tests -v
+          "$RUNNER_TEMP/venv-3.11/bin/pytest" -rs -q
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Test on Python 3.12
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/venv-3.12"
+          "$RUNNER_TEMP/venv-3.12/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/venv-3.12/bin/python" -m pip install -e ".[dev]"
+          "$RUNNER_TEMP/venv-3.12/bin/penfield-backup" --version
+          "$RUNNER_TEMP/venv-3.12/bin/python" -m unittest discover -s tests -v
+          "$RUNNER_TEMP/venv-3.12/bin/pytest" -rs -q
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Test on Python 3.13
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/venv-3.13"
+          "$RUNNER_TEMP/venv-3.13/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/venv-3.13/bin/python" -m pip install -e ".[dev]"
+          "$RUNNER_TEMP/venv-3.13/bin/penfield-backup" --version
+          "$RUNNER_TEMP/venv-3.13/bin/python" -m unittest discover -s tests -v
+          "$RUNNER_TEMP/venv-3.13/bin/pytest" -rs -q
