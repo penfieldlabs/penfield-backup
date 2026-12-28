@@ -82,7 +82,7 @@ printf '%s\n' 'YOUR_PENFIELD_API_KEY' > ~/.config/penfield-backup/api-key
 
 ## Automated Backups
 
-### Crontab (daily at 03:15 UTC, keeping 30 days)
+### Crontab (daily at 03:15 local time, retaining the latest 30 backups)
 
 Use the full path to the installed `penfield-backup` binary (find it with `command -v penfield-backup`), or invoke `python3 /path/to/penfield_backup.py` for the standalone script:
 
